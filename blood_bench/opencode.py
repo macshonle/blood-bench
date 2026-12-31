@@ -20,12 +20,20 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import TINY_ANCHOR_OPENCODE
-from .runner import PACKAGE_MANIFEST, grade_solution, parse_blood_cmd, run_cmd
+from .runner import (
+    PACKAGE_MANIFEST,
+    extract_function_body,
+    grade_shadow_pair,
+    grade_solution,
+    parse_blood_cmd,
+    run_cmd,
+)
 from .schema import (
     AttemptRecord,
     ContextMode,
     GradeResult,
     HarnessMode,
+    ShadowGradeResult,
     Task,
     TaskRun,
     ToolCallRecord,
@@ -634,6 +642,16 @@ def evaluate_task_opencode(
 
         final_code = ws.read_main_code()
         grade = grader(task, final_code)
+        shadow: ShadowGradeResult | None = None
+        if (
+            grade_fn is None
+            and task.shadow_scaffold_refined
+            and task.shadow_scaffold_unrefined
+            and task.shadow_fn_name
+        ):
+            body = extract_function_body(final_code, task.shadow_fn_name)
+            if body:
+                shadow = grade_shadow_pair(task, body, blood_cmd=blood_cmd, timeout_s=timeout_s)
         prompt_tokens_est = _estimate_messages_tokens(messages)
         attempt = AttemptRecord(
             attempt=1,
@@ -645,6 +663,7 @@ def evaluate_task_opencode(
             completion_tokens=total_completion_tokens,
             finish_reason=last_finish_reason,
             wall_ms=total_model_ms,
+            shadow=shadow,
         )
         return TaskRun(
             task_id=task.id,

@@ -627,6 +627,8 @@ def main(argv: list[str] | None = None) -> int:
 
         total_edits = sum(r.edit_calls for r in runs)
         ok_edits = sum(r.edit_successes for r in runs)
+        total_prompt_tokens = sum(a.prompt_tokens for r in runs for a in r.attempts)
+        total_completion_tokens = sum(a.completion_tokens for r in runs for a in r.attempts)
         summary: dict[str, object] = {
             "model": args.model,
             "suite": "control",
@@ -640,6 +642,8 @@ def main(argv: list[str] | None = None) -> int:
             "edit_successes": ok_edits,
             "edit_success_rate": (ok_edits / total_edits) if total_edits > 0 else None,
             "avg_tool_turns": (sum(r.tool_turns for r in runs) / len(runs)) if runs else 0.0,
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_completion_tokens": total_completion_tokens,
         }
         esr = f"{ok_edits}/{total_edits}" if total_edits > 0 else "n/a"
         print(
