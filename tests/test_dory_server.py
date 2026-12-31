@@ -212,18 +212,84 @@ def test_parse_dory_tool_calls_thinking_mode_unclosed_truncation() -> None:
     assert "fn draft()" in reasoning
 
 
-def test_torch_dory_backend_fails_closed_on_missing_or_unimplemented_adapters(tmp_path: Path) -> None:
+def test_torch_dory_backend_fails_closed_on_missing_adapter(tmp_path: Path) -> None:
     from blood_bench.dory_server import TorchDoryBackend
 
     missing = tmp_path / "does_not_exist.safetensors"
     with pytest.raises(FileNotFoundError):
         TorchDoryBackend(str(tmp_path), s_offset_path=missing)
+    with pytest.raises(FileNotFoundError):
+        TorchDoryBackend(str(tmp_path), s0_path=missing)
+    with pytest.raises(FileNotFoundError):
+        TorchDoryBackend(str(tmp_path), adapters=(("o_blood", "s_offset", missing),))
 
-    real_file = tmp_path / "adapter.safetensors"
-    real_file.write_bytes(b"")
-    with pytest.raises(NotImplementedError):
-        TorchDoryBackend(str(tmp_path), s_offset_path=real_file)
-    with pytest.raises(NotImplementedError):
-        TorchDoryBackend(str(tmp_path), s0_path=real_file)
-    with pytest.raises(NotImplementedError):
-        TorchDoryBackend(str(tmp_path), adapters=(("o_blood", "s_offset", real_file),))
+
+def test_dory_torch_cached_decode_and_adapters(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from blood_bench.dory_server import TorchDoryBackend
+    from blood_bench.dory_torch import DORY_GDP_SITES, DoryTorchModel
+
+    model = DoryTorchModel.tiny(seed=7)
+    ids = torch.tensor([[3, 11, 25, 7, 19, 42]], dtype=torch.long)
+
+    # 1. Verify cached prefill + token-by-token decode matches full-sequence forward for k=2 and k=4.
+    for k in (2, 4):
+        model.set_loops(k)
+        with torch.inference_mode():
+            full_logits = model(ids, passes=k)
+            cache = model.make_cache()
+            prefill_logits = model(ids[:, :4], passes=k, cache=cache)
+            step1 = model(ids[:, 4:5], passes=k, cache=cache)
+            step2 = model(ids[:, 5:6], passes=k, cache=cache)
+            cached_logits = torch.cat((prefill_logits, step1, step2), dim=1)
+        assert torch.allclose(full_logits, cached_logits, atol=1e-4, rtol=1e-4)
+
+    # 2. Verify S0 and s_offset adapters load from safetensors and serve cleanly.
+    def _write_adapter(path: Path, val: float) -> None:
+        header_obj: dict[str, object] = {}
+        blobs = bytearray()
+        shape = [4, 4, 4]
+        count = 4 * 4 * 4
+        raw = struct.pack(f"<{count}f", *([val] * count))
+        for site in DORY_GDP_SITES:
+            start = len(blobs)
+            blobs.extend(raw)
+            header_obj[f"p{site}"] = {"dtype": "F32", "shape": shape, "data_offsets": [start, len(blobs)]}
+        header_bytes = json.dumps(header_obj).encode("utf-8")
+        path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + bytes(blobs))
+
+    s0_file = tmp_path / "s0.safetensors"
+    off_file = tmp_path / "offset.safetensors"
+    _write_adapter(s0_file, 0.25)
+    _write_adapter(off_file, -0.35)
+
+    class _DummyTok:
+        eos_ids = {0}
+
+        def encode(self, text: str) -> list[int]:
+            return [3, 11, 25, 7]
+
+        def decode(self, tids: list[int]) -> str:
+            return " ".join(str(t) for t in tids)
+
+    backend = TorchDoryBackend(
+        str(tmp_path),
+        adapters=(("s0_blood", "s0", s0_file), ("o_blood", "s_offset", off_file)),
+        device="cpu",
+        model=model,
+        tokenizer=_DummyTok(),
+    )
+    assert backend.adapters == ("s0_blood", "o_blood")
+
+    for model_name in ("dory-k2", "dory-k4", "dory-k4:s0_blood", "dory-k4:o_blood"):
+        status, resp = handle_chat_completion(
+            {
+                "model": model_name,
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 3,
+                "temperature": 0.0,
+            },
+            backend,
+        )
+        assert status == 200
+        assert resp["usage"]["completion_tokens"] <= 3

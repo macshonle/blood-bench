@@ -598,7 +598,7 @@ class MLXDoryBackend(BaseDoryBackend):
 
 
 class TorchDoryBackend(BaseDoryBackend):
-    """CUDA / PyTorch Transformers backend for RTX 4090 and RTX PRO 6000 96GB."""
+    """CUDA / PyTorch backend for RTX 4090 and RTX PRO 6000 96GB with S0 and O hooks."""
 
     def __init__(
         self,
@@ -607,60 +607,106 @@ class TorchDoryBackend(BaseDoryBackend):
         s0_path: Path | None = None,
         s_offset_path: Path | None = None,
         adapters: tuple[tuple[str, str, Path], ...] = (),
+        device: str | None = None,
+        model: Any | None = None,
+        tokenizer: Any | None = None,
     ) -> None:
         for p in (s0_path, s_offset_path, *(path for _, _, path in adapters)):
             if p is not None and not Path(p).is_file():
                 raise FileNotFoundError(f"Adapter file not found: {p}")
-        if s0_path is not None or s_offset_path is not None or adapters:
-            raise NotImplementedError(
-                "TorchDoryBackend S0/s_offset hooks are not yet implemented; "
-                "refusing to silently serve the frozen base under an adapter name."
-            )
 
+        import numpy as np
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        from .dory_torch import DoryTokenizer, DoryTorchModel
 
         self._torch = torch
         self._lock = threading.Lock()
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id_or_dir, trust_remote_code=True)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_id_or_dir,
-            trust_remote_code=True,
-            torch_dtype=torch.bfloat16,
-            device_map="auto",
-        )
-        self.model.eval()
-        self.adapters = ()
+        resolved_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self._device = torch.device(resolved_device)
+
+        if model is not None and tokenizer is not None:
+            self.model = model
+            self.tokenizer = tokenizer
+        else:
+            folder = Path(model_id_or_dir)
+            if not folder.is_dir():
+                from huggingface_hub import snapshot_download
+
+                folder = Path(snapshot_download(repo_id=model_id_or_dir))
+            dtype = torch.bfloat16 if self._device.type == "cuda" else torch.float32
+            self.tokenizer = DoryTokenizer(folder)
+            self.model = DoryTorchModel.from_folder(folder, device=self._device, dtype=dtype)
+
+        self.eos_ids = set(getattr(self.tokenizer, "eos_ids", set()) or set())
+
+        def _load_dict(p: Path | None) -> dict[str, Any] | None:
+            if p is None:
+                return None
+            raw_map = load_safetensors_f32(p)
+            return {
+                k: torch.from_numpy(np.frombuffer(buf, dtype=np.float32).reshape(shape).copy()).to(
+                    device=self._device, dtype=torch.float32
+                )
+                for k, (shape, buf) in raw_map.items()
+            }
+
+        self.default_pair = (_load_dict(s0_path), _load_dict(s_offset_path))
+        self._adapter_map: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+        for name, kind, path in adapters:
+            arrs = _load_dict(path)
+            self._adapter_map[name] = (arrs, None) if kind == "s0" else (None, arrs)
+        self.adapters = tuple(self._adapter_map.keys())
 
     def generate(self, req: ChatRequest) -> tuple[str, int, int, str]:
-        if req.adapter:
-            raise NotImplementedError(f"TorchDoryBackend does not support adapter `{req.adapter}` yet.")
         torch = self._torch
-        with self._lock:
-            if hasattr(self.model, "set_loops"):
-                self.model.set_loops(req.k)
-            elif req.k != 4:
-                raise NotImplementedError(f"Model does not expose set_loops() for k={req.k}")
+        s0, offsets = self._adapter_map[req.adapter] if req.adapter else self.default_pair
+        tokens = self.tokenizer.encode(req.prompt)
+        if not tokens:
+            return "", 0, 0, "stop"
+        with self._lock, torch.inference_mode():
+            self.model.set_loops(req.k)
+            cache = self.model.make_cache(s0=s0)
+            gen: torch.Generator | None = None
             if req.seed is not None:
-                torch.manual_seed(req.seed)
-                if torch.cuda.is_available():
-                    torch.cuda.manual_seed_all(req.seed)
-            enc = self.tokenizer(req.prompt, return_tensors="pt", add_special_tokens=False)
-            input_ids = enc["input_ids"].to(self.model.device)
-            prompt_len = int(input_ids.shape[1])
-            gen_kwargs: dict[str, Any] = {
-                "max_new_tokens": req.max_tokens,
-                "do_sample": req.temperature > 0.0,
-            }
-            if req.temperature > 0.0:
-                gen_kwargs["temperature"] = req.temperature
-                gen_kwargs["top_p"] = req.top_p
-            with torch.no_grad():
-                out_ids = self.model.generate(input_ids, **gen_kwargs)
-            new_ids = out_ids[0, prompt_len:]
-            text = self.tokenizer.decode(new_ids, skip_special_tokens=False)
-            finish_reason = "length" if len(new_ids) >= req.max_tokens else "stop"
-            return text, prompt_len, int(len(new_ids)), finish_reason
+                gen = torch.Generator(device=self._device)
+                gen.manual_seed(int(req.seed) % 2**63)
+
+            chunk = 512
+            logits = None
+            for i in range(0, len(tokens), chunk):
+                ids = torch.tensor([tokens[i : i + chunk]], dtype=torch.long, device=self._device)
+                logits = self.model(ids, passes=req.k, cache=cache, s_offset=offsets)[:, -1, :]
+
+            assert logits is not None
+            generated: list[int] = []
+            finish_reason = "length"
+            for _ in range(req.max_tokens):
+                if req.temperature <= 0.0 or req.top_p <= 0.0:
+                    tok_id = int(torch.argmax(logits, dim=-1).item())
+                else:
+                    scaled = logits.float() / req.temperature
+                    if req.top_p < 1.0:
+                        sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
+                        probs = torch.softmax(sorted_logits, dim=-1)
+                        cumprobs = torch.cumsum(probs, dim=-1)
+                        remove = cumprobs - probs > req.top_p
+                        sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+                        probs = torch.softmax(sorted_logits, dim=-1)
+                        picked = torch.multinomial(probs, num_samples=1, generator=gen)
+                        tok_id = int(sorted_idx.gather(-1, picked).item())
+                    else:
+                        probs = torch.softmax(scaled, dim=-1)
+                        tok_id = int(torch.multinomial(probs, num_samples=1, generator=gen).item())
+                if tok_id in self.eos_ids:
+                    finish_reason = "stop"
+                    break
+                generated.append(tok_id)
+                step_ids = torch.tensor([[tok_id]], dtype=torch.long, device=self._device)
+                logits = self.model(step_ids, passes=req.k, cache=cache, s_offset=offsets)[:, -1, :]
+
+            text = self.tokenizer.decode(generated)
+            return text, len(tokens), len(generated), finish_reason
 
 
 def handle_chat_completion(body: Any, backend: BaseDoryBackend) -> tuple[int, dict[str, Any]]:
