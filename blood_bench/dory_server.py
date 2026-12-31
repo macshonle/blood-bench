@@ -26,6 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .telemetry import is_wsl2, platform_info, snapshot_process_memory
+
 logger = logging.getLogger(__name__)
 
 # 1-indexed Gated DeltaProduct recurrent sites in Dory 2.0 4B (11 layers).
@@ -435,7 +437,12 @@ def parse_chat_request(body: Any, adapters: tuple[str, ...] = ()) -> ChatRequest
 class BaseDoryBackend:
     """Minimal backend contract implemented by MLX (macOS) and PyTorch/CUDA (Linux)."""
 
+    backend_name: str = "unknown"
     adapters: tuple[str, ...] = ()
+
+    def memory_stats(self) -> dict[str, Any]:
+        """Return backend-specific device memory statistics (MiB)."""
+        return {}
 
     def generate(self, req: ChatRequest) -> tuple[str, int, int, str]:
         """Return `(raw_text, prompt_tokens, completion_tokens, finish_reason)`."""
@@ -492,6 +499,22 @@ def _offset_gdp_mlx(m: Any, offset: Any, x: Any, mask: Any, cache: Any) -> Any:
 
 class MLXDoryBackend(BaseDoryBackend):
     """Apple Silicon MLX backend for Dory 2.0 4B with S0 and O (s_offset) hooks."""
+
+    backend_name: str = "mlx"
+
+    def memory_stats(self) -> dict[str, Any]:
+        mx = self._mx
+        mib = 1024.0 * 1024.0
+        out: dict[str, Any] = {"kind": "apple_unified_metal"}
+        for attr, key in (
+            ("get_active_memory", "active_mib"),
+            ("get_peak_memory", "peak_mib"),
+            ("get_cache_memory", "cache_mib"),
+        ):
+            fn = getattr(mx, attr, None)
+            if callable(fn):
+                out[key] = round(float(fn()) / mib, 2)
+        return out
 
     def __init__(
         self,
@@ -599,6 +622,26 @@ class MLXDoryBackend(BaseDoryBackend):
 
 class TorchDoryBackend(BaseDoryBackend):
     """CUDA / PyTorch backend for RTX 4090 and RTX PRO 6000 96GB with S0 and O hooks."""
+
+    backend_name: str = "torch"
+
+    def memory_stats(self) -> dict[str, Any]:
+        torch = self._torch
+        mib = 1024.0 * 1024.0
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            idx = self._device.index if self._device.index is not None else torch.cuda.current_device()
+            free_b, total_b = torch.cuda.mem_get_info(idx)
+            return {
+                "kind": "cuda_wsl2" if is_wsl2() else "cuda_linux",
+                "device": torch.cuda.get_device_name(idx),
+                "allocated_mib": round(torch.cuda.memory_allocated(idx) / mib, 2),
+                "peak_allocated_mib": round(torch.cuda.max_memory_allocated(idx) / mib, 2),
+                "reserved_mib": round(torch.cuda.memory_reserved(idx) / mib, 2),
+                "peak_reserved_mib": round(torch.cuda.max_memory_reserved(idx) / mib, 2),
+                "driver_free_mib": round(free_b / mib, 2),
+                "driver_total_mib": round(total_b / mib, 2),
+            }
+        return {"kind": "torch_cpu"}
 
     def __init__(
         self,
@@ -768,7 +811,17 @@ class _DoryHTTPHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            self._send_json({"status": "ok", "models": list(DORY_MODELS)})
+            backend = self.server.backend  # type: ignore[attr-defined]
+            self._send_json(
+                {
+                    "status": "ok",
+                    "models": list(DORY_MODELS),
+                    "backend": getattr(backend, "backend_name", "unknown"),
+                    "memory": backend.memory_stats(),
+                    "process": snapshot_process_memory(),
+                    "platform": platform_info(),
+                }
+            )
             return
         if self.path == "/v1/models":
             names = list(DORY_MODELS)

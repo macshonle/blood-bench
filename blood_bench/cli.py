@@ -25,6 +25,7 @@ from .runner import (
     verify_anti_rust_repairs,
 )
 from .schema import ContextMode, HarnessMode, Split, TaskFamily
+from .telemetry import RunTelemetryTracker
 
 
 def _default_skill_path() -> Path:
@@ -405,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
         enable_skill_tool = not args.no_skill_tool
+        tracker = RunTelemetryTracker.start(base_url=args.base_url)
 
         for task in tasks:
             if harness is HarnessMode.OPENCODE:
@@ -451,8 +453,16 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"{tag}  {task.id:24s}  attempts={len(tr.attempts)}  model={model_ms}ms  blood={check_ms}ms")
 
+        telemetry = tracker.finish(base_url=args.base_url)
         total_prompt_tokens = sum(a.prompt_tokens for r in runs for a in r.attempts)
         total_completion_tokens = sum(a.completion_tokens for r in runs for a in r.attempts)
+        total_model_wall_ms = sum(a.wall_ms for r in runs for a in r.attempts)
+        total_grade_wall_ms = sum(a.grade.wall_ms for r in runs for a in r.attempts)
+        finish_reasons: dict[str, int] = {}
+        for r in runs:
+            for a in r.attempts:
+                fr = a.finish_reason or "unknown"
+                finish_reasons[fr] = finish_reasons.get(fr, 0) + 1
         first_grades = [r.attempts[0].grade for r in runs if r.attempts]
         final_grades = [r.attempts[-1].grade for r in runs if r.attempts]
         failure_stages: dict[str, int] = {}
@@ -480,6 +490,33 @@ def main(argv: list[str] | None = None) -> int:
                     reg = a.shadow.regime
                     counts[reg] = counts.get(reg, 0) + 1
             return counts
+
+        per_task: list[dict[str, object]] = []
+        for r in runs:
+            p_tok = sum(a.prompt_tokens for a in r.attempts)
+            c_tok = sum(a.completion_tokens for a in r.attempts)
+            m_ms = sum(a.wall_ms for a in r.attempts)
+            g_ms = sum(a.grade.wall_ms for a in r.attempts)
+            last_a = r.attempts[-1] if r.attempts else None
+            row: dict[str, object] = {
+                "task_id": r.task_id,
+                "passed": r.passed,
+                "attempts": len(r.attempts),
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "model_wall_ms": m_ms,
+                "grade_wall_ms": g_ms,
+                "tokens_per_sec": round(c_tok / (m_ms / 1000.0), 2) if m_ms > 0 else None,
+                "finish_reasons": [a.finish_reason for a in r.attempts if a.finish_reason],
+                "failure_stage": None if r.passed else (last_a.grade.failure_stage if last_a else "unknown"),
+                "shadow_regime": (last_a.shadow.regime if (last_a and last_a.shadow) else None),
+            }
+            if harness is HarnessMode.OPENCODE:
+                row["tool_turns"] = r.tool_turns
+                row["edit_calls"] = r.edit_calls
+                row["edit_successes"] = r.edit_successes
+                row["skill_loaded"] = r.skill_loaded
+            per_task.append(row)
 
         first_atts = [r.attempts[0] for r in runs if r.attempts]
         final_atts = [r.attempts[-1] for r in runs if r.attempts]
@@ -519,8 +556,18 @@ def main(argv: list[str] | None = None) -> int:
             "shadow_regimes_at_1": _shadow_counts(first_atts),
             "shadow_regimes_final": _shadow_counts(final_atts),
             "failure_stages": failure_stages,
+            "finish_reasons": finish_reasons,
             "total_prompt_tokens": total_prompt_tokens,
             "total_completion_tokens": total_completion_tokens,
+            "total_model_wall_ms": total_model_wall_ms,
+            "total_grade_wall_ms": total_grade_wall_ms,
+            "effective_tokens_per_sec": (
+                round(total_completion_tokens / (total_model_wall_ms / 1000.0), 2)
+                if total_model_wall_ms > 0
+                else None
+            ),
+            "telemetry": telemetry,
+            "per_task": per_task,
         }
         if harness is HarnessMode.OPENCODE:
             total_edits = sum(r.edit_calls for r in runs)
@@ -602,6 +649,7 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_s=args.timeout_s,
             )
 
+        tracker = RunTelemetryTracker.start(base_url=args.base_url)
         runs = []
         pass_total = 0
         for task in tasks:
@@ -625,10 +673,27 @@ def main(argv: list[str] | None = None) -> int:
                 f"edits={edit_str:5s}  model={model_ms}ms  test={check_ms}ms"
             )
 
+        telemetry = tracker.finish(base_url=args.base_url)
         total_edits = sum(r.edit_calls for r in runs)
         ok_edits = sum(r.edit_successes for r in runs)
         total_prompt_tokens = sum(a.prompt_tokens for r in runs for a in r.attempts)
         total_completion_tokens = sum(a.completion_tokens for r in runs for a in r.attempts)
+        total_model_wall_ms = sum(a.wall_ms for r in runs for a in r.attempts)
+        total_grade_wall_ms = sum(a.grade.wall_ms for r in runs for a in r.attempts)
+        per_task_ctrl: list[dict[str, object]] = [
+            {
+                "task_id": r.task_id,
+                "passed": r.passed,
+                "tool_turns": r.tool_turns,
+                "edit_calls": r.edit_calls,
+                "edit_successes": r.edit_successes,
+                "prompt_tokens": sum(a.prompt_tokens for a in r.attempts),
+                "completion_tokens": sum(a.completion_tokens for a in r.attempts),
+                "model_wall_ms": sum(a.wall_ms for a in r.attempts),
+                "grade_wall_ms": sum(a.grade.wall_ms for a in r.attempts),
+            }
+            for r in runs
+        ]
         summary: dict[str, object] = {
             "model": args.model,
             "suite": "control",
@@ -644,6 +709,15 @@ def main(argv: list[str] | None = None) -> int:
             "avg_tool_turns": (sum(r.tool_turns for r in runs) / len(runs)) if runs else 0.0,
             "total_prompt_tokens": total_prompt_tokens,
             "total_completion_tokens": total_completion_tokens,
+            "total_model_wall_ms": total_model_wall_ms,
+            "total_grade_wall_ms": total_grade_wall_ms,
+            "effective_tokens_per_sec": (
+                round(total_completion_tokens / (total_model_wall_ms / 1000.0), 2)
+                if total_model_wall_ms > 0
+                else None
+            ),
+            "telemetry": telemetry,
+            "per_task": per_task_ctrl,
         }
         esr = f"{ok_edits}/{total_edits}" if total_edits > 0 else "n/a"
         print(
