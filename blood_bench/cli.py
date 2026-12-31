@@ -1,0 +1,687 @@
+"""Command-line entry point for blood-bench (invoked via `uv run blood-bench`)."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+from .catalog import check_train_eval_overlap, get_tasks
+from .control_tasks import evaluate_control_task, get_control_tasks, verify_control_task
+from .opencode import chat_complete_tools, evaluate_task_opencode
+from .runner import (
+    PINNED_BLOOD_VERSION,
+    chat_complete_rich,
+    check_pinned_blood_version,
+    evaluate_task,
+    export_distill_pack,
+    grade_shadow_pair,
+    grade_solution,
+    preflight,
+    verify_anti_rust_repairs,
+)
+from .schema import ContextMode, HarnessMode, Split, TaskFamily
+
+
+def _default_skill_path() -> Path:
+    return Path("vendor/blood/SKILL.md")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="blood-bench")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_pre = sub.add_parser("preflight", help="Check that the pinned Blood CLI is available")
+    p_pre.add_argument("--blood-cmd", default="blood", help="e.g. 'blood' or 'wsl blood'")
+    p_pre.add_argument(
+        "--allow-version-mismatch",
+        action="store_true",
+        help=f"Allow a Blood compiler version other than pinned {PINNED_BLOOD_VERSION}",
+    )
+
+    p_list = sub.add_parser("list", help="List benchmark tasks")
+    p_list.add_argument("--split", choices=[s.value for s in Split], default=None)
+    p_list.add_argument("--family", choices=[f.value for f in TaskFamily], default=None)
+
+    p_ov = sub.add_parser("check-overlap", help="Verify zero n-token overlap between train and eval/confirm")
+    p_ov.add_argument("--ngram", type=int, default=8)
+
+    p_ref = sub.add_parser(
+        "verify-refs",
+        help="Compile and test every task's reference solution (including interface & negative checks)",
+    )
+    p_ref.add_argument("--blood-cmd", default="blood", help="e.g. 'blood' or 'wsl blood'")
+    p_ref.add_argument("--split", choices=[s.value for s in Split], default=None)
+    p_ref.add_argument("--family", choices=[f.value for f in TaskFamily], default=None)
+
+    p_vrep = sub.add_parser(
+        "verify-repairs",
+        help="Verify every anti-Rust repair pair fails blood check before fix and passes after fix",
+    )
+    p_vrep.add_argument("--blood-cmd", default="blood", help="e.g. 'blood' or 'wsl blood'")
+
+    p_vshad = sub.add_parser(
+        "verify-shadow",
+        help="Verify paired refined vs. unrefined shadow grading across all 5 canonical verification outcomes",
+    )
+    p_vshad.add_argument("--blood-cmd", default="blood", help="e.g. 'blood' or 'wsl blood'")
+
+    p_run = sub.add_parser(
+        "run",
+        help="Evaluate an OpenAI-compatible model endpoint (pass@1 + repair@k) against Blood",
+    )
+    p_run.add_argument("--base-url", required=True, help="OpenAI-compatible /v1 base URL (local server or hosted API)")
+    p_run.add_argument("--model", required=True, help="Model ID exposed by the endpoint")
+    p_run.add_argument(
+        "--mode",
+        choices=[m.value for m in ContextMode],
+        default=ContextMode.TINY_ANCHOR.value,
+    )
+    p_run.add_argument(
+        "--harness",
+        choices=[h.value for h in HarnessMode],
+        default=HarnessMode.DIRECT.value,
+        help="Evaluation harness: 'direct' (pass@1 + repair) or 'opencode' (multi-turn tool loop)",
+    )
+    p_run.add_argument("--split", choices=[s.value for s in Split], default=Split.EVAL.value)
+    p_run.add_argument("--family", choices=[f.value for f in TaskFamily], default=None)
+    p_run.add_argument(
+        "--preset",
+        choices=["core8", "confirm8"],
+        default=None,
+        help="Convenience task subset: 'core8' (8 non-algo eval tasks) or 'confirm8' (8 confirm tasks)",
+    )
+    p_run.add_argument("--skill-path", type=Path, default=_default_skill_path())
+    p_run.add_argument("--max-repairs", type=int, default=2)
+    p_run.add_argument("--max-turns", type=int, default=16, help="Max tool turns for --harness opencode (default 16)")
+    p_run.add_argument(
+        "--no-skill-tool",
+        action="store_true",
+        help="Disable the on-demand `skill` tool in --harness opencode (pure skill-off arm)",
+    )
+    p_run.add_argument("--temperature", type=float, default=0.0)
+    p_run.add_argument("--max-tokens", type=int, default=1024)
+    p_run.add_argument("--seed", type=int, default=421)
+    p_run.add_argument("--timeout-s", type=float, default=120.0)
+    p_run.add_argument("--blood-cmd", default="blood", help="e.g. 'blood' or 'wsl blood'")
+    p_run.add_argument(
+        "--allow-version-mismatch",
+        action="store_true",
+        help=f"Allow running against a Blood compiler version other than pinned {PINNED_BLOOD_VERSION}",
+    )
+    p_run.add_argument("--api-key-env", default="", help="Env var holding API key (e.g. OPENAI_API_KEY)")
+    p_run.add_argument("--out", type=Path, default=None, help="Output JSONL path (companion .summary.json also written)")
+
+    p_dist = sub.add_parser(
+        "export-distill",
+        help="Export zero-leakage teacher/student distillation JSONL (SKILL.md + train split only)",
+    )
+    p_dist.add_argument("--skill-path", type=Path, default=_default_skill_path())
+    p_dist.add_argument(
+        "--extra-doc",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional extra reference doc (e.g. vendor/blood/references/language.md)",
+    )
+    p_dist.add_argument(
+        "--examples-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of bundled .blood examples (e.g. vendor/blood/examples)",
+    )
+    p_dist.add_argument(
+        "--max-example-chars",
+        type=int,
+        default=2500,
+        help="Skip bundled examples larger than this many characters (default 2500; 0 disables cap)",
+    )
+    p_dist.add_argument(
+        "--repair-log",
+        type=Path,
+        action="append",
+        default=[],
+        help="Train-split run JSONL log to convert failed attempts into masked multi-turn repair records",
+    )
+    p_dist.add_argument("--no-repairs", action="store_true", help="Omit anti-Rust repair pairs")
+    p_dist.add_argument("--out", type=Path, default=Path("runs/blood_v0_0_28_distill.jsonl"))
+
+    p_vctrl = sub.add_parser(
+        "verify-control",
+        help="Verify the 8-task non-Blood Rust/Python OpenCode control suite (starter fails, ref passes)",
+    )
+    p_vctrl.add_argument("--lang", choices=["python", "rust"], default=None)
+
+    p_rctrl = sub.add_parser(
+        "run-control",
+        help="Evaluate an endpoint on the 8-task non-Blood Rust/Python OpenCode control suite",
+    )
+    p_rctrl.add_argument("--base-url", required=True)
+    p_rctrl.add_argument("--model", required=True)
+    p_rctrl.add_argument("--lang", choices=["python", "rust"], default=None)
+    p_rctrl.add_argument("--max-turns", type=int, default=16)
+    p_rctrl.add_argument("--temperature", type=float, default=0.0)
+    p_rctrl.add_argument("--max-tokens", type=int, default=1024)
+    p_rctrl.add_argument("--seed", type=int, default=421)
+    p_rctrl.add_argument("--timeout-s", type=float, default=120.0)
+    p_rctrl.add_argument("--api-key-env", default="")
+    p_rctrl.add_argument("--out", type=Path, default=None)
+
+    p_srv = sub.add_parser(
+        "serve",
+        help="Serve Dory 2.0 4B over an OpenAI-compatible API with native XML tool calling (MLX or CUDA)",
+    )
+    p_srv.add_argument(
+        "--model-dir",
+        required=True,
+        help="Local model path (e.g. ../dory2/model) or HF repo ID (nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16)",
+    )
+    p_srv.add_argument("--backend", choices=["auto", "mlx", "torch"], default="auto")
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8081)
+    p_srv.add_argument("--s0-path", type=Path, default=None, help="Optional default S0 .safetensors adapter")
+    p_srv.add_argument("--s-offset-path", type=Path, default=None, help="Optional default O (s_offset) .safetensors adapter")
+    p_srv.add_argument(
+        "--adapters",
+        action="append",
+        default=[],
+        metavar="NAME=[s0:|s_offset:]PATH",
+        help="Hot-swappable named adapters exposed as dory-k4:NAME",
+    )
+
+    args = parser.parse_args(argv)
+
+    if args.command == "preflight":
+        out = preflight(args.blood_cmd)
+        if not out.ok:
+            print(f"FAILED (rc={out.returncode}): {out.stderr.strip() or out.stdout.strip()}", file=sys.stderr)
+            return 1
+        ver_str = out.stdout.strip() or out.stderr.strip()
+        if not args.allow_version_mismatch and not check_pinned_blood_version(out):
+            print(
+                f"VERSION MISMATCH: expected Blood {PINNED_BLOOD_VERSION}, got '{ver_str}'. "
+                f"Pass --allow-version-mismatch to override.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"OK ({out.wall_ms} ms): {ver_str}")
+        return 0
+
+    if args.command == "list":
+        split = Split(args.split) if args.split else None
+        family = TaskFamily(args.family) if args.family else None
+        for task in get_tasks(split=split, family=family):
+            print(f"{task.split.value:7s}  {task.family.value:18s}  {task.id:28s}  {task.title}")
+        return 0
+
+    if args.command == "check-overlap":
+        collisions = check_train_eval_overlap(args.ngram)
+        if collisions:
+            for tr, ev, span in collisions:
+                print(f"OVERLAP train={tr} heldout={ev}: {span}", file=sys.stderr)
+            return 1
+        print(f"OK: zero {args.ngram}-token overlaps between train and eval/confirm splits.")
+        return 0
+
+    if args.command == "verify-refs":
+        split = Split(args.split) if args.split else None
+        family = TaskFamily(args.family) if args.family else None
+        tasks = get_tasks(split=split, family=family)
+        passed = 0
+        for task in tasks:
+            if not task.reference_solution.strip():
+                print(f"SKIP  {task.id:28s}  (no reference solution)")
+                continue
+            res = grade_solution(task, task.reference_solution, blood_cmd=args.blood_cmd)
+            if res.passed:
+                passed += 1
+                print(f"PASS  {task.id:28s}  ({res.wall_ms} ms)")
+            else:
+                print(
+                    f"FAIL  {task.id:28s}  stage={res.failure_stage} check={res.check_ok} "
+                    f"iface={res.interface_ok} test={res.test_ok} "
+                    f"neg={res.negative_rejects_ok} ({res.wall_ms} ms)\n{res.diagnostic}",
+                    file=sys.stderr,
+                )
+        print(f"\nVerified {passed}/{len(tasks)} reference solutions.")
+        return 0 if passed == len(tasks) else 1
+
+    if args.command == "verify-repairs":
+        rows = verify_anti_rust_repairs(blood_cmd=args.blood_cmd)
+        passed = 0
+        for rid, broken_failed, fixed_passed, diag in rows:
+            if broken_failed and fixed_passed:
+                passed += 1
+                print(f"PASS  {rid}")
+            else:
+                print(f"FAIL  {rid}  {diag}", file=sys.stderr)
+        print(f"\nVerified {passed}/{len(rows)} anti-Rust repair pairs.")
+        return 0 if passed == len(rows) else 1
+
+    if args.command == "verify-shadow":
+        cases = [
+            ("confirm-guard-slot-cap", "if x <= 31 { x } else { 31 }", "both_pass"),
+            ("confirm-guard-slot-cap", "if x <= 32 { x } else { 31 }", "compiler_caught_bug"),
+            ("confirm-guard-slot-cap", "if x < 31 { x } else { 30 }", "compiler_missed_bug"),
+            ("confirm-guard-slot-cap", "std.num.min(x, 31)", "compiler_rejected_valid"),
+            ("confirm-guard-slot-cap", "Slot(x)", "runtime_trap_both"),
+            (
+                "confirm-guard-temp-band",
+                "if t < -20 { -20 } else if t > 40 { 40 } else { t }",
+                "both_pass",
+            ),
+            (
+                "confirm-guard-temp-band",
+                "if t < -20 { -20 } else if t > 41 { 40 } else { t }",
+                "compiler_caught_bug",
+            ),
+            (
+                "eval-shadow-div-guard",
+                "if d >= 1 { .Some(divide(n, d)) } else { .None }",
+                "both_pass",
+            ),
+            (
+                "eval-shadow-div-guard",
+                "if d >= 0 { .Some(divide(n, d)) } else { .None }",
+                "compiler_caught_bug",
+            ),
+        ]
+        tasks_by_id = {t.id: t for t in get_tasks()}
+        passed = 0
+        for tid, body, expected in cases:
+            task = tasks_by_id[tid]
+            res = grade_shadow_pair(task, body, blood_cmd=args.blood_cmd)
+            ok = res.regime == expected
+            if ok:
+                passed += 1
+                print(f"PASS  {tid:24s}  regime={res.regime:23s}  body={body}")
+            else:
+                print(
+                    f"FAIL  {tid:24s}  expected={expected} got={res.regime}  body={body}",
+                    file=sys.stderr,
+                )
+        print(f"\nVerified {passed}/{len(cases)} paired shadow-grading cases.")
+        return 0 if passed == len(cases) else 1
+
+    if args.command == "export-distill":
+        if not args.skill_path.exists():
+            print(f"Missing skill file: {args.skill_path}", file=sys.stderr)
+            return 1
+        count = export_distill_pack(
+            args.out,
+            skill_path=args.skill_path,
+            extra_docs=tuple(args.extra_doc),
+            examples_dir=args.examples_dir,
+            max_example_chars=args.max_example_chars,
+            repair_logs=tuple(args.repair_log),
+            include_repairs=not args.no_repairs,
+        )
+        digest = hashlib.sha256(args.out.read_bytes()).hexdigest()
+        print(f"Exported {count} train-only distillation records to {args.out} (sha256={digest})")
+        return 0
+
+    if args.command == "run":
+        mode = ContextMode(args.mode)
+        harness = HarnessMode(args.harness)
+        skill_text: str | None = None
+        if mode is ContextMode.FULL_SKILL:
+            if not args.skill_path.exists():
+                print(f"FULL_SKILL mode requires {args.skill_path}", file=sys.stderr)
+                return 1
+            skill_text = args.skill_path.read_text(encoding="utf-8")
+        elif harness is HarnessMode.OPENCODE and args.skill_path.exists():
+            # Stage SKILL.md into .opencode/skills/blood/SKILL.md for optional on-demand `skill` tool calls.
+            skill_text = args.skill_path.read_text(encoding="utf-8")
+
+        api_key = ""
+        if args.api_key_env:
+            api_key = os.environ.get(args.api_key_env, "").strip()
+            if not api_key:
+                print(
+                    f"Environment variable {args.api_key_env} is not set or empty. "
+                    f"Export it (e.g. `export {args.api_key_env}=...`) and retry.",
+                    file=sys.stderr,
+                )
+                return 1
+        if args.preset == "core8":
+            tasks = [
+                t
+                for t in get_tasks(split=Split.EVAL)
+                if t.family not in (TaskFamily.ALGO_PSEUDOCODE, TaskFamily.REFINEMENT_SHADOW)
+            ]
+        elif args.preset == "confirm8":
+            tasks = get_tasks(split=Split.CONFIRM)
+        else:
+            split = Split(args.split) if args.split else None
+            family = TaskFamily(args.family) if args.family else None
+            tasks = get_tasks(split=split, family=family)
+
+        def complete(messages: list[dict[str, str]]):
+            return chat_complete_rich(
+                base_url=args.base_url,
+                model=args.model,
+                messages=messages,
+                api_key=api_key,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                seed=args.seed,
+                timeout_s=args.timeout_s,
+            )
+
+        def complete_tools(messages: list[dict[str, object]], tools: list[dict[str, object]]):
+            return chat_complete_tools(
+                base_url=args.base_url,
+                model=args.model,
+                messages=messages,
+                tools=tools,
+                api_key=api_key,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                seed=args.seed,
+                timeout_s=args.timeout_s,
+            )
+
+        runs = []
+        pass_at_1 = 0
+        pass_total = 0
+        blood_ver = preflight(args.blood_cmd)
+        if not blood_ver.ok:
+            print(
+                f"Blood compiler preflight failed (rc={blood_ver.returncode}): "
+                f"{blood_ver.stderr.strip() or blood_ver.stdout.strip()}",
+                file=sys.stderr,
+            )
+            return 1
+        blood_version = (blood_ver.stdout or blood_ver.stderr).strip()
+        if not args.allow_version_mismatch and not check_pinned_blood_version(blood_ver):
+            print(
+                f"Blood version mismatch: expected {PINNED_BLOOD_VERSION}, got '{blood_version}'. "
+                f"Pass --allow-version-mismatch to override.",
+                file=sys.stderr,
+            )
+            return 1
+        enable_skill_tool = not args.no_skill_tool
+
+        for task in tasks:
+            if harness is HarnessMode.OPENCODE:
+                tr = evaluate_task_opencode(
+                    task,
+                    mode=mode,
+                    model=args.model,
+                    turn_fn=complete_tools,
+                    skill_text=skill_text,
+                    enable_skill_tool=enable_skill_tool,
+                    max_turns=args.max_turns,
+                    blood_cmd=args.blood_cmd,
+                )
+            else:
+                tr = evaluate_task(
+                    task,
+                    mode=mode,
+                    model=args.model,
+                    complete_fn=complete,
+                    skill_text=skill_text,
+                    max_repairs=args.max_repairs,
+                    blood_cmd=args.blood_cmd,
+                )
+            runs.append(tr)
+            if tr.passed:
+                pass_total += 1
+                if harness is HarnessMode.OPENCODE:
+                    tag = f"PASS@{tr.tool_turns}t"
+                elif len(tr.attempts) == 1:
+                    pass_at_1 += 1
+                    tag = "PASS@1"
+                else:
+                    tag = f"PASS@R{len(tr.attempts) - 1}"
+            else:
+                tag = "FAIL  "
+            model_ms = sum(a.wall_ms for a in tr.attempts)
+            check_ms = sum(a.grade.wall_ms for a in tr.attempts)
+            if harness is HarnessMode.OPENCODE:
+                edit_str = f"{tr.edit_successes}/{tr.edit_calls}"
+                print(
+                    f"{tag:7s}  {task.id:24s}  turns={tr.tool_turns}  edits={edit_str:5s}  "
+                    f"skill={int(tr.skill_loaded)}  model={model_ms}ms  blood={check_ms}ms"
+                )
+            else:
+                print(f"{tag}  {task.id:24s}  attempts={len(tr.attempts)}  model={model_ms}ms  blood={check_ms}ms")
+
+        total_prompt_tokens = sum(a.prompt_tokens for r in runs for a in r.attempts)
+        total_completion_tokens = sum(a.completion_tokens for r in runs for a in r.attempts)
+        first_grades = [r.attempts[0].grade for r in runs if r.attempts]
+        final_grades = [r.attempts[-1].grade for r in runs if r.attempts]
+        failure_stages: dict[str, int] = {}
+        for g in final_grades:
+            if not g.passed:
+                stage = g.failure_stage or "unknown"
+                failure_stages[stage] = failure_stages.get(stage, 0) + 1
+
+        def _criteria_counts(grades: list) -> dict[str, int]:
+            return {
+                "static_refinement_ok": sum(1 for g in grades if g.static_refinement_ok),
+                "dynamic_safety_ok": sum(1 for g in grades if g.dynamic_safety_ok),
+                "functional_correctness_ok": sum(1 for g in grades if g.functional_correctness_ok),
+                "all_three_ok": sum(
+                    1
+                    for g in grades
+                    if g.static_refinement_ok and g.dynamic_safety_ok and g.functional_correctness_ok
+                ),
+            }
+
+        def _shadow_counts(atts: list) -> dict[str, int]:
+            counts: dict[str, int] = {}
+            for a in atts:
+                if a.shadow is not None:
+                    reg = a.shadow.regime
+                    counts[reg] = counts.get(reg, 0) + 1
+            return counts
+
+        first_atts = [r.attempts[0] for r in runs if r.attempts]
+        final_atts = [r.attempts[-1] for r in runs if r.attempts]
+        first_attempt = next((a for r in runs for a in r.attempts), None)
+        summary: dict[str, object] = {
+            "model": args.model,
+            "mode": mode.value,
+            "harness": harness.value,
+            "split": args.split,
+            "family": args.family,
+            "preset": args.preset,
+            "temperature": args.temperature,
+            "effective_temperature": (
+                first_attempt.effective_temperature
+                if first_attempt and first_attempt.effective_temperature is not None
+                else args.temperature
+            ),
+            "max_tokens": args.max_tokens,
+            "effective_max_tokens": (
+                first_attempt.effective_max_tokens
+                if first_attempt and first_attempt.effective_max_tokens is not None
+                else args.max_tokens
+            ),
+            "seed": args.seed,
+            "blood_version": blood_version,
+            "skill_sha256": (
+                hashlib.sha256(skill_text.encode("utf-8")).hexdigest() if skill_text else None
+            ),
+            "total": len(tasks),
+            "pass_total": pass_total,
+            "check_ok_count": sum(1 for g in final_grades if g.check_ok),
+            "interface_ok_count": sum(1 for g in final_grades if g.interface_ok),
+            "test_ok_count": sum(1 for g in final_grades if g.test_ok),
+            "negative_rejects_ok_count": sum(1 for g in final_grades if g.negative_rejects_ok),
+            "criteria_at_1": _criteria_counts(first_grades),
+            "criteria_final": _criteria_counts(final_grades),
+            "shadow_regimes_at_1": _shadow_counts(first_atts),
+            "shadow_regimes_final": _shadow_counts(final_atts),
+            "failure_stages": failure_stages,
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_completion_tokens": total_completion_tokens,
+        }
+        if harness is HarnessMode.OPENCODE:
+            total_edits = sum(r.edit_calls for r in runs)
+            ok_edits = sum(r.edit_successes for r in runs)
+            summary["max_turns"] = args.max_turns
+            summary["skill_tool_enabled"] = enable_skill_tool
+            summary["edit_calls"] = total_edits
+            summary["edit_successes"] = ok_edits
+            summary["edit_success_rate"] = (ok_edits / total_edits) if total_edits > 0 else None
+            summary["avg_tool_turns"] = (sum(r.tool_turns for r in runs) / len(runs)) if runs else 0.0
+            summary["skill_load_count"] = sum(1 for r in runs if r.skill_loaded)
+            esr = f"{ok_edits}/{total_edits}" if total_edits > 0 else "n/a"
+            print(
+                f"\nSummary ({args.model}, {mode.value}, opencode): pass={pass_total}/{len(tasks)}, "
+                f"edits={esr}, avg_turns={summary['avg_tool_turns']:.1f}, "
+                f"skill_loads={summary['skill_load_count']}/{len(tasks)}"
+            )
+        else:
+            summary["max_repairs"] = args.max_repairs
+            summary["pass_at_1"] = pass_at_1
+            solved_within = {
+                str(k): sum(1 for r in runs if r.passed and len(r.attempts) <= k + 1)
+                for k in range(args.max_repairs + 1)
+            }
+            summary["solved_within_k_repairs"] = solved_within
+            print(
+                f"\nSummary ({args.model}, {mode.value}): pass@1={pass_at_1}/{len(tasks)}, "
+                f"pass@all={pass_total}/{len(tasks)}, repairs={solved_within}"
+            )
+
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with args.out.open("w", encoding="utf-8") as f:
+                for tr in runs:
+                    f.write(json.dumps(dataclasses.asdict(tr), ensure_ascii=False) + "\n")
+            summary_path = args.out.with_suffix(".summary.json")
+            summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            print(f"Wrote {args.out} and {summary_path}")
+        return 0
+
+    if args.command == "verify-control":
+        tasks = get_control_tasks(args.lang)
+        passed = 0
+        for task in tasks:
+            starter_failed, ref_passed, diag = verify_control_task(task)
+            if starter_failed and ref_passed:
+                passed += 1
+                print(f"PASS  {task.id:24s}  ({task.language})")
+            else:
+                print(
+                    f"FAIL  {task.id:24s}  starter_failed={starter_failed} ref_passed={ref_passed}\n{diag}",
+                    file=sys.stderr,
+                )
+        print(f"\nVerified {passed}/{len(tasks)} control tasks.")
+        return 0 if passed == len(tasks) else 1
+
+    if args.command == "run-control":
+        api_key = ""
+        if args.api_key_env:
+            api_key = os.environ.get(args.api_key_env, "").strip()
+            if not api_key:
+                print(
+                    f"Environment variable {args.api_key_env} is not set or empty.",
+                    file=sys.stderr,
+                )
+                return 1
+        tasks = get_control_tasks(args.lang)
+
+        def complete_ctrl_tools(messages: list[dict[str, object]], tools: list[dict[str, object]]):
+            return chat_complete_tools(
+                base_url=args.base_url,
+                model=args.model,
+                messages=messages,
+                tools=tools,
+                api_key=api_key,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                seed=args.seed,
+                timeout_s=args.timeout_s,
+            )
+
+        runs = []
+        pass_total = 0
+        for task in tasks:
+            tr = evaluate_control_task(
+                task,
+                model=args.model,
+                turn_fn=complete_ctrl_tools,
+                max_turns=args.max_turns,
+            )
+            runs.append(tr)
+            if tr.passed:
+                pass_total += 1
+                tag = f"PASS@{tr.tool_turns}t"
+            else:
+                tag = "FAIL  "
+            model_ms = sum(a.wall_ms for a in tr.attempts)
+            check_ms = sum(a.grade.wall_ms for a in tr.attempts)
+            edit_str = f"{tr.edit_successes}/{tr.edit_calls}"
+            print(
+                f"{tag:7s}  {task.id:24s}  lang={task.language:6s}  turns={tr.tool_turns}  "
+                f"edits={edit_str:5s}  model={model_ms}ms  test={check_ms}ms"
+            )
+
+        total_edits = sum(r.edit_calls for r in runs)
+        ok_edits = sum(r.edit_successes for r in runs)
+        summary: dict[str, object] = {
+            "model": args.model,
+            "suite": "control",
+            "language": args.lang or "all",
+            "harness": HarnessMode.OPENCODE.value,
+            "max_turns": args.max_turns,
+            "seed": args.seed,
+            "total": len(tasks),
+            "pass_total": pass_total,
+            "edit_calls": total_edits,
+            "edit_successes": ok_edits,
+            "edit_success_rate": (ok_edits / total_edits) if total_edits > 0 else None,
+            "avg_tool_turns": (sum(r.tool_turns for r in runs) / len(runs)) if runs else 0.0,
+        }
+        esr = f"{ok_edits}/{total_edits}" if total_edits > 0 else "n/a"
+        print(
+            f"\nSummary ({args.model}, control/{summary['language']}, opencode): "
+            f"pass={pass_total}/{len(tasks)}, edits={esr}, avg_turns={summary['avg_tool_turns']:.1f}"
+        )
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with args.out.open("w", encoding="utf-8") as f:
+                for tr in runs:
+                    f.write(json.dumps(dataclasses.asdict(tr), ensure_ascii=False) + "\n")
+            summary_path = args.out.with_suffix(".summary.json")
+            summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            print(f"Wrote {args.out} and {summary_path}")
+        return 0
+
+    if args.command == "serve":
+        import logging
+        import signal
+
+        from .dory_server import DoryHTTPServer, build_backend, parse_adapter_spec
+
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        parsed_adapters = tuple(parse_adapter_spec(spec) for spec in args.adapters)
+        backend = build_backend(
+            backend=args.backend,
+            model_dir=args.model_dir,
+            s0_path=args.s0_path,
+            s_offset_path=args.s_offset_path,
+            adapters=parsed_adapters,
+        )
+        try:
+            with DoryHTTPServer(args.host, args.port, backend) as srv:
+                print(f"Serving Dory 2.0 on {args.host}:{args.port} (/v1, adapters={list(backend.adapters)})")
+                srv.serve_forever()
+        except KeyboardInterrupt:
+            print("\nStopped.")
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

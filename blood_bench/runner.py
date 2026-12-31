@@ -1,0 +1,908 @@
+"""Cross-platform Blood compiler runner and OpenAI-compatible evaluation harness."""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+
+from dataclasses import dataclass, replace
+
+from .catalog import TINY_ANCHOR, check_records_eval_overlap, check_train_eval_overlap, get_tasks
+from .schema import (
+    AttemptRecord,
+    CommandOutcome,
+    ContextMode,
+    GradeResult,
+    ShadowGradeResult,
+    Split,
+    Task,
+    TaskRun,
+)
+
+CODE_BLOCK_RE = re.compile(r"```(?:blood)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+PINNED_BLOOD_VERSION = "0.0.28"
+
+
+@dataclass(frozen=True)
+class DirectCompletion:
+    """Rich direct completion response preserving usage, finish_reason, and effective decoding params."""
+
+    content: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    finish_reason: str = ""
+    effective_max_tokens: int = 0
+    effective_temperature: float | None = None
+
+
+def parse_blood_cmd(blood_cmd: str = "blood") -> tuple[str, ...]:
+    """Split a Blood invocation such as 'blood' or 'wsl blood' safely."""
+    parts = tuple(shlex.split(blood_cmd))
+    if not parts:
+        raise ValueError("blood_cmd must not be empty")
+    return parts
+
+
+def run_cmd(
+    argv: tuple[str, ...],
+    *,
+    cwd: Path | None = None,
+    timeout_s: float = 30.0,
+) -> CommandOutcome:
+    """Execute a subprocess with deterministic timeout handling."""
+    start = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+        wall_ms = int((time.perf_counter() - start) * 1000)
+        return CommandOutcome(
+            command=argv,
+            returncode=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            wall_ms=wall_ms,
+        )
+    except FileNotFoundError as exc:
+        wall_ms = int((time.perf_counter() - start) * 1000)
+        return CommandOutcome(
+            command=argv,
+            returncode=127,
+            stdout="",
+            stderr=str(exc),
+            wall_ms=wall_ms,
+        )
+    except subprocess.TimeoutExpired as exc:
+        wall_ms = int((time.perf_counter() - start) * 1000)
+        return CommandOutcome(
+            command=argv,
+            returncode=-1,
+            stdout=(exc.stdout or "") if isinstance(exc.stdout, str) else "",
+            stderr=(exc.stderr or "") if isinstance(exc.stderr, str) else "",
+            wall_ms=wall_ms,
+            timed_out=True,
+        )
+
+
+def preflight(blood_cmd: str = "blood") -> CommandOutcome:
+    """Verify that the pinned Blood toolchain is reachable (native or via WSL2)."""
+    base = parse_blood_cmd(blood_cmd)
+    return run_cmd((*base, "--version"), timeout_s=15.0)
+
+
+def check_pinned_blood_version(outcome: CommandOutcome, expected: str = PINNED_BLOOD_VERSION) -> bool:
+    """Return True iff preflight succeeded and mentions the pinned Blood version."""
+    if not outcome.ok:
+        return False
+    banner = (outcome.stdout + " " + outcome.stderr).strip()
+    return expected in banner
+
+
+def extract_blood_code(response_text: str) -> str:
+    """Extract the first fenced Blood code block, or return trimmed text as fallback."""
+    match = CODE_BLOCK_RE.search(response_text)
+    if match:
+        return match.group(1).strip()
+    return response_text.strip()
+
+
+def build_messages(
+    task: Task,
+    mode: ContextMode,
+    *,
+    skill_text: str | None = None,
+    prior_code: str | None = None,
+    prior_diagnostic: str | None = None,
+) -> list[dict[str, str]]:
+    """Build chat messages for full_skill, tiny_anchor, or no_anchor arms."""
+    if mode is ContextMode.FULL_SKILL:
+        if not skill_text or not skill_text.strip():
+            raise ValueError("ContextMode.FULL_SKILL requires non-empty skill_text")
+        system = (
+            "You are writing valid, self-contained Blood code. Follow the Blood "
+            "language skill below carefully and reply with a single ```blood code block.\n\n"
+            + skill_text.strip()
+        )
+    elif mode is ContextMode.TINY_ANCHOR:
+        system = TINY_ANCHOR
+    else:
+        system = "Write valid, self-contained Blood code in a single ```blood code block."
+
+    user_parts = [
+        f"Task: {task.title}",
+        task.prompt,
+        "Required public interface:\n```blood\n" + task.signature_hint + "\n```",
+    ]
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "\n\n".join(user_parts)},
+    ]
+    if prior_code is not None and prior_diagnostic is not None:
+        messages.append({"role": "assistant", "content": f"```blood\n{prior_code}\n```"})
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "The Blood compiler/test runner reported the following diagnostic. "
+                    "Fix the code and return a single ```blood code block:\n\n"
+                    + prior_diagnostic.strip()
+                ),
+            }
+        )
+    return messages
+
+
+PACKAGE_MANIFEST = 'Package { name: "bench_task" }\n'
+
+
+def _prepare_package(pkg_dir: Path, source: str) -> None:
+    """Create a minimal standalone Blood package directory."""
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "package.blood").write_text(PACKAGE_MANIFEST, encoding="utf-8")
+    (pkg_dir / "main.blood").write_text(source, encoding="utf-8")
+
+
+def _strip_line_comments(code: str) -> str:
+    return "\n".join(line.split("//", 1)[0] for line in code.splitlines())
+
+
+def _normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _normalize_sig(sig: str) -> str:
+    """Normalize whitespace, strip `bench_task.` prefix, and ignore parameter names while keeping `mut`/types."""
+    s = _normalize_ws(re.sub(r"\bbench_task\.", "", sig))
+
+    def _strip_param_names(m: re.Match[str]) -> str:
+        inner = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\s*:", ":", m.group(1))
+        return f"({inner})"
+
+    return re.sub(r"\(([^()]*)\)", _strip_param_names, s)
+
+
+def _sig_matches(required: str, declared_lines: list[str]) -> bool:
+    norm_req = _normalize_sig(required)
+    for line in declared_lines:
+        if line == norm_req:
+            return True
+        if line.startswith(norm_req) and len(line) > len(norm_req):
+            nxt = line[len(norm_req)]
+            if nxt in (" ", "=", "(", "<", "{", ":"):
+                return True
+    return False
+
+
+def _verify_public_interface(
+    base: tuple[str, ...],
+    pkg_dir: Path,
+    required_signatures: tuple[str, ...],
+    timeout_s: float,
+) -> tuple[bool, str]:
+    """Check exported `bench_task.*` public signatures via `blood map --sig 'bench_task.*'`."""
+    if not required_signatures:
+        return True, ""
+    sig_res = run_cmd(
+        (*base, "--db", ".blood_store", "map", "--sig", "bench_task.*"),
+        cwd=pkg_dir,
+        timeout_s=timeout_s,
+    )
+    if not sig_res.ok:
+        return False, f"Interface inspection failed: {(sig_res.stderr or sig_res.stdout).strip()}"
+    declared_lines = [
+        _normalize_sig(ln)
+        for ln in sig_res.stdout.splitlines()
+        if "bench_task." in ln
+    ]
+    missing = [req for req in required_signatures if not _sig_matches(req, declared_lines)]
+    if missing:
+        return False, "Interface mismatch in `bench_task.*`; missing required public declarations: " + "; ".join(missing)
+    return True, ""
+
+
+def grade_solution(
+    task: Task,
+    code: str,
+    *,
+    blood_cmd: str = "blood",
+    timeout_s: float = 30.0,
+) -> GradeResult:
+    """Grade one Blood solution in an isolated temp package via blood check/show/test."""
+    base = parse_blood_cmd(blood_cmd)
+    start = time.perf_counter()
+    if task.forbidden_patterns:
+        cleaned = _strip_line_comments(code)
+        for pattern, reason in task.forbidden_patterns:
+            if re.search(pattern, cleaned):
+                return GradeResult(
+                    task_id=task.id,
+                    check_ok=False,
+                    test_ok=False,
+                    negative_rejects_ok=False,
+                    diagnostic=f"Policy violation: {reason}",
+                    wall_ms=int((time.perf_counter() - start) * 1000),
+                    interface_ok=False,
+                    failure_stage="policy",
+                )
+    with tempfile.TemporaryDirectory(prefix=f"blood_bench_{task.id}_") as tmp:
+        root = Path(tmp)
+        main_pkg = root / "pkg_main"
+        combined = code.rstrip() + "\n\n" + task.test_harness.lstrip()
+        _prepare_package(main_pkg, combined)
+
+        check_res = run_cmd(
+            (*base, "--db", ".blood_store", "check"),
+            cwd=main_pkg,
+            timeout_s=timeout_s,
+        )
+        if not check_res.ok:
+            diag = (check_res.stderr or check_res.stdout).strip()
+            return GradeResult(
+                task_id=task.id,
+                check_ok=False,
+                test_ok=False,
+                negative_rejects_ok=False,
+                diagnostic=diag,
+                wall_ms=int((time.perf_counter() - start) * 1000),
+                interface_ok=False,
+                failure_stage="check",
+            )
+
+        iface_ok, iface_diag = _verify_public_interface(
+            base, main_pkg, task.required_signatures, timeout_s
+        )
+        if not iface_ok:
+            return GradeResult(
+                task_id=task.id,
+                check_ok=True,
+                test_ok=False,
+                negative_rejects_ok=False,
+                diagnostic=iface_diag,
+                wall_ms=int((time.perf_counter() - start) * 1000),
+                interface_ok=False,
+                failure_stage="interface",
+            )
+
+        test_res = run_cmd(
+            (*base, "--db", ".blood_store", "test"),
+            cwd=main_pkg,
+            timeout_s=timeout_s,
+        )
+        if not test_res.ok:
+            diag = (test_res.stderr or test_res.stdout).strip()
+            return GradeResult(
+                task_id=task.id,
+                check_ok=True,
+                test_ok=False,
+                negative_rejects_ok=False,
+                diagnostic=diag,
+                wall_ms=int((time.perf_counter() - start) * 1000),
+                interface_ok=True,
+                failure_stage="test",
+            )
+
+        for idx, neg_snippet in enumerate(task.negative_compile_cases):
+            neg_pkg = root / f"pkg_neg_{idx}"
+            _prepare_package(neg_pkg, code.rstrip() + "\n\n" + neg_snippet + "\n")
+            neg_res = run_cmd(
+                (*base, "--db", ".blood_store", "check"),
+                cwd=neg_pkg,
+                timeout_s=timeout_s,
+            )
+            neg_diag = (neg_res.stderr + "\n" + neg_res.stdout).strip()
+            if neg_res.ok:
+                return GradeResult(
+                    task_id=task.id,
+                    check_ok=True,
+                    test_ok=True,
+                    negative_rejects_ok=False,
+                    diagnostic=f"Refinement failure: invalid case {idx} unexpectedly passed blood check.",
+                    wall_ms=int((time.perf_counter() - start) * 1000),
+                    interface_ok=True,
+                    failure_stage="negative_probe",
+                )
+            if neg_res.timed_out or "contract_violation_static" not in neg_diag:
+                return GradeResult(
+                    task_id=task.id,
+                    check_ok=True,
+                    test_ok=True,
+                    negative_rejects_ok=False,
+                    diagnostic=(
+                        f"Refinement probe {idx} failed without contract_violation_static "
+                        f"(timed_out={neg_res.timed_out}): {neg_diag[:240]}"
+                    ),
+                    wall_ms=int((time.perf_counter() - start) * 1000),
+                    interface_ok=True,
+                    failure_stage="negative_probe",
+                )
+
+    return GradeResult(
+        task_id=task.id,
+        check_ok=True,
+        test_ok=True,
+        negative_rejects_ok=True,
+        diagnostic="",
+        wall_ms=int((time.perf_counter() - start) * 1000),
+        interface_ok=True,
+        failure_stage="passed",
+    )
+
+
+def extract_function_body(code: str, fn_name: str) -> str | None:
+    """Extract the brace-balanced body of `pub fn <fn_name>(...) ... { <body> }` from Blood source."""
+    pattern = re.compile(rf"\b(?:pub\s+)?fn\s+{re.escape(fn_name)}\s*\([^)]*\)[^{{]*\{{")
+    match = pattern.search(code)
+    if not match:
+        return None
+    idx = match.end()
+    depth = 1
+    in_str = False
+    escape = False
+    while idx < len(code) and depth > 0:
+        ch = code[idx]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        idx += 1
+    if depth != 0:
+        return None
+    return code[match.end() : idx - 1].strip()
+
+
+def _classify_refined_error(diag: str) -> str:
+    if "contract_violation_static" in diag:
+        return "contract_violation_static"
+    if "type_mismatch" in diag:
+        return "type_mismatch"
+    return "other" if diag.strip() else ""
+
+
+def grade_shadow_pair(
+    task: Task,
+    body: str,
+    *,
+    blood_cmd: str = "blood",
+    timeout_s: float = 30.0,
+) -> ShadowGradeResult:
+    """Grade the exact same function body under refined vs. unrefined scaffolds."""
+    if not task.shadow_scaffold_refined or not task.shadow_scaffold_unrefined:
+        raise ValueError(f"Task `{task.id}` does not define paired shadow scaffolds.")
+    refined_code = task.shadow_scaffold_refined.replace("{{BODY}}", body)
+    unrefined_code = task.shadow_scaffold_unrefined.replace("{{BODY}}", body)
+    # Drop forbidden_patterns so runtime-constructor trap behavior can be measured directly.
+    refined_task = replace(task, forbidden_patterns=())
+    unrefined_task = replace(
+        task,
+        forbidden_patterns=(),
+        required_signatures=(),
+        negative_compile_cases=(),
+    )
+    ref_grade = grade_solution(refined_task, refined_code, blood_cmd=blood_cmd, timeout_s=timeout_s)
+    unref_grade = grade_solution(unrefined_task, unrefined_code, blood_cmd=blood_cmd, timeout_s=timeout_s)
+
+    if ref_grade.passed and unref_grade.passed:
+        regime = "both_pass"
+    elif not ref_grade.check_ok and unref_grade.check_ok and not unref_grade.test_ok:
+        regime = "compiler_caught_bug"
+    elif not ref_grade.check_ok and unref_grade.passed:
+        regime = "compiler_rejected_valid"
+    elif ref_grade.check_ok and not ref_grade.test_ok and unref_grade.check_ok and not unref_grade.test_ok:
+        diag_l = (ref_grade.diagnostic + " " + unref_grade.diagnostic).lower()
+        if any(tok in diag_l for tok in ("trap", "panic", "contract", "refinement")):
+            regime = "runtime_trap_both"
+        else:
+            regime = "compiler_missed_bug"
+    elif not ref_grade.check_ok and not unref_grade.check_ok:
+        regime = "both_compile_fail"
+    else:
+        regime = "other"
+    err_kind = _classify_refined_error(ref_grade.diagnostic) if not ref_grade.check_ok else ""
+    return ShadowGradeResult(
+        task_id=task.id,
+        refined=ref_grade,
+        unrefined=unref_grade,
+        regime=regime,
+        refined_error_kind=err_kind,
+    )
+
+
+def chat_complete_rich(
+    *,
+    base_url: str,
+    model: str,
+    messages: list[dict[str, str]],
+    api_key: str = "",
+    temperature: float = 0.0,
+    max_tokens: int = 1024,
+    seed: int = 421,
+    timeout_s: float = 120.0,
+) -> DirectCompletion:
+    """OpenAI-compatible /v1/chat/completions client returning content + actual usage & effective params."""
+    url = base_url.rstrip("/") + "/chat/completions"
+    is_reasoning = model.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+    if is_reasoning:
+        eff_max_tokens = max(max_tokens, 4096)
+        eff_temp: float | None = None
+        payload: dict[str, object] = {
+            "model": model,
+            "messages": messages,
+            "max_completion_tokens": eff_max_tokens,
+            "seed": seed,
+        }
+    else:
+        eff_max_tokens = max_tokens
+        eff_temp = temperature
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "seed": seed,
+        }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"HTTP {exc.code} from {url}: {body}") from exc
+    choice = data["choices"][0]
+    usage = data.get("usage") or {}
+    return DirectCompletion(
+        content=choice["message"].get("content") or "",
+        prompt_tokens=int(usage.get("prompt_tokens") or 0),
+        completion_tokens=int(usage.get("completion_tokens") or 0),
+        finish_reason=str(choice.get("finish_reason") or ""),
+        effective_max_tokens=eff_max_tokens,
+        effective_temperature=eff_temp,
+    )
+
+
+def chat_complete(
+    *,
+    base_url: str,
+    model: str,
+    messages: list[dict[str, str]],
+    api_key: str = "",
+    temperature: float = 0.0,
+    max_tokens: int = 1024,
+    seed: int = 421,
+    timeout_s: float = 120.0,
+) -> str:
+    """Backwards-compatible text-only wrapper over `chat_complete_rich`."""
+    return chat_complete_rich(
+        base_url=base_url,
+        model=model,
+        messages=messages,
+        api_key=api_key,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        seed=seed,
+        timeout_s=timeout_s,
+    ).content
+
+
+def _estimate_tokens(messages: list[dict[str, str]]) -> int:
+    return sum(max(1, len(m.get("content", "")) // 4) for m in messages)
+
+
+def evaluate_task(
+    task: Task,
+    *,
+    mode: ContextMode,
+    model: str,
+    complete_fn: Callable[[list[dict[str, str]]], str | DirectCompletion],
+    skill_text: str | None = None,
+    max_repairs: int = 2,
+    blood_cmd: str = "blood",
+    timeout_s: float = 30.0,
+    grade_fn: Callable[[Task, str], GradeResult] | None = None,
+) -> TaskRun:
+    """Run pass@1 + up to max_repairs compiler-guided repair attempts on one task."""
+    grader = grade_fn or (lambda t, c: grade_solution(t, c, blood_cmd=blood_cmd, timeout_s=timeout_s))
+    attempts: list[AttemptRecord] = []
+    prior_code: str | None = None
+    prior_diag: str | None = None
+    passed = False
+
+    for attempt_idx in range(1, max_repairs + 2):
+        messages = build_messages(
+            task,
+            mode,
+            skill_text=skill_text,
+            prior_code=prior_code,
+            prior_diagnostic=prior_diag,
+        )
+        t0 = time.perf_counter()
+        resp = complete_fn(messages)
+        model_ms = int((time.perf_counter() - t0) * 1000)
+        if isinstance(resp, DirectCompletion):
+            raw = resp.content
+            p_toks = resp.prompt_tokens
+            c_toks = resp.completion_tokens
+            f_reason = resp.finish_reason
+            eff_max = resp.effective_max_tokens
+            eff_temp = resp.effective_temperature
+        else:
+            raw = resp
+            p_toks = 0
+            c_toks = 0
+            f_reason = ""
+            eff_max = 0
+            eff_temp = None
+        code = extract_blood_code(raw)
+        grade = grader(task, code)
+        shadow_res: ShadowGradeResult | None = None
+        if (
+            grade_fn is None
+            and task.shadow_scaffold_refined
+            and task.shadow_scaffold_unrefined
+            and task.shadow_fn_name
+        ):
+            body = extract_function_body(code, task.shadow_fn_name)
+            if body is not None:
+                shadow_res = grade_shadow_pair(
+                    task, body, blood_cmd=blood_cmd, timeout_s=timeout_s
+                )
+        attempts.append(
+            AttemptRecord(
+                attempt=attempt_idx,
+                raw_response=raw,
+                extracted_code=code,
+                grade=grade,
+                prompt_tokens_est=_estimate_tokens(messages),
+                prompt_tokens=p_toks,
+                completion_tokens=c_toks,
+                finish_reason=f_reason,
+                effective_max_tokens=eff_max,
+                effective_temperature=eff_temp,
+                wall_ms=model_ms,
+                shadow=shadow_res,
+            )
+        )
+        if grade.passed:
+            passed = True
+            break
+        prior_code = code
+        prior_diag = grade.diagnostic or "Compilation or test failed without stderr."
+
+    return TaskRun(
+        task_id=task.id,
+        split=task.split.value,
+        family=task.family.value,
+        context_mode=mode.value,
+        model=model,
+        passed=passed,
+        attempts=attempts,
+    )
+
+
+# Targeted anti-Rust -> Blood v0.0.28 repair pairs verified by `blood-bench verify-repairs`
+# (every broken snippet must fail `blood check` and every fixed snippet must pass).
+ANTI_RUST_REPAIRS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "repair-let-mut-and-usize",
+        "Fix `let mut` and `usize` for Blood v0.0.28.",
+        "namespace fix_demo\npub fn count_pos(xs: [i64]) -> usize {\n    let mut n: usize = 0\n    for x in xs { if x > 0 { n += 1 } }\n    n\n}",
+        "namespace fix_demo\npub fn count_pos(xs: [i64]) -> u64 {\n    let n: u64 = 0\n    for x in xs { if x > 0 { n += 1 } }\n    n\n}",
+    ),
+    (
+        "repair-as-cast-and-block-comment",
+        "Fix `as` cast and `/* */` block comment for Blood v0.0.28.",
+        "namespace fix_demo\n/* convert non-negative i64 */\npub fn to_count(x: i64) -> u64 {\n    if x <= 0 { 0 } else { x as u64 }\n}",
+        "namespace fix_demo\n// convert non-negative i64\npub fn to_count(x: i64) -> u64 {\n    if x <= 0 { 0 } else { x.to_u64() }\n}",
+    ),
+    (
+        "repair-option-syntax",
+        "Fix `Option::Some` / `Option::None` / `unwrap_or` to Blood v0.0.28 `.Some` / `.None` / `??`.",
+        "namespace fix_demo\npub fn first_or(xs: [i64], fb: i64) -> i64 {\n    let v: Option<i64> = if xs.len() > 0 { Option::Some(xs[0]) } else { Option::None }\n    v.unwrap_or(fb)\n}",
+        "namespace fix_demo\npub fn first_or(xs: [i64], fb: i64) -> i64 {\n    let v: Option<i64> = if xs.len() > 0 { .Some(xs[0]) } else { .None }\n    v ?? fb\n}",
+    ),
+    (
+        "repair-mut-callsite",
+        "Fix missing call-site `mut` annotation on mutable argument in Blood v0.0.28.",
+        "namespace fix_demo\npub fn bump(mut n: u64) { n += 1 }\npub fn bump_twice(mut n: u64) {\n    bump(n)\n    bump(n)\n}",
+        "namespace fix_demo\npub fn bump(mut n: u64) { n += 1 }\npub fn bump_twice(mut n: u64) {\n    bump(mut n)\n    bump(mut n)\n}",
+    ),
+    (
+        "repair-needs-fails-order",
+        "Fix `needs`/`fails` placement to come after `-> R` in Blood v0.0.28.",
+        "namespace fix_demo\npub service IdGen { fn next_id() -> u64; }\n@derive(Copy, std.Eq)\npub enum IdErr { Overflow }\npub fn alloc_id(limit: u64) needs { IdGen } fails { IdErr } -> u64 {\n    let id = IdGen.next_id()\n    if id >= limit { fail IdErr.Overflow }\n    id\n}",
+        "namespace fix_demo\npub service IdGen { fn next_id() -> u64; }\n@derive(Copy, std.Eq)\npub enum IdErr { Overflow }\npub fn alloc_id(limit: u64) -> u64 needs { IdGen } fails { IdErr } {\n    let id = IdGen.next_id()\n    if id >= limit { fail IdErr.Overflow }\n    id\n}",
+    ),
+    (
+        "repair-double-colon-path",
+        "Fix Rust `::` associated-function separator to Blood v0.0.28 `.` (`Vec.new`, `Box.new`, `Map.new`).",
+        "namespace fix_demo\npub struct Node { val: i64, next: Option<Box<Node>> }\npub fn single_node(v: i64) -> Vec<Box<Node>> {\n    let out = Vec::new<Box<Node>>()\n    out.push(Box::new(Node { val: v, next: .None }))\n    out\n}",
+        "namespace fix_demo\npub struct Node { val: i64, next: Option<Box<Node>> }\npub fn single_node(v: i64) -> Vec<Box<Node>> {\n    let out = Vec.new<Box<Node>>()\n    out.push(Box.new(Node { val: v, next: .None }))\n    out\n}",
+    ),
+    (
+        "repair-range-pattern-match",
+        "Fix unsupported Rust `0..=3` match range patterns to `if`/`else if` guards in Blood v0.0.28.",
+        "namespace fix_demo\npub type Score = u8 where self <= 10\npub fn tier(s: Score) -> str {\n    match s {\n        0..=3 => \"low\",\n        4..=7 => \"mid\",\n        _ => \"high\",\n    }\n}",
+        "namespace fix_demo\npub type Score = u8 where self <= 10\npub fn tier(s: Score) -> str {\n    if s <= 3 { \"low\" }\n    else if s <= 7 { \"mid\" }\n    else { \"high\" }\n}",
+    ),
+)
+
+
+def verify_anti_rust_repairs(blood_cmd: str = "blood", timeout_s: float = 30.0) -> list[tuple[str, bool, bool, str]]:
+    """Verify each repair pair's broken code fails `blood check` and fixed code passes."""
+    base = parse_blood_cmd(blood_cmd)
+    results: list[tuple[str, bool, bool, str]] = []
+    for rid, _, broken, fixed in ANTI_RUST_REPAIRS:
+        with tempfile.TemporaryDirectory(prefix=f"blood_rep_{rid}_") as tmp:
+            root = Path(tmp)
+            b_dir = root / "broken"
+            f_dir = root / "fixed"
+            _prepare_package(b_dir, broken.rstrip() + "\n")
+            _prepare_package(f_dir, fixed.rstrip() + "\n")
+            b_res = run_cmd((*base, "--db", ".blood_store", "check"), cwd=b_dir, timeout_s=timeout_s)
+            f_res = run_cmd((*base, "--db", ".blood_store", "check"), cwd=f_dir, timeout_s=timeout_s)
+            diag = "" if (not b_res.ok and f_res.ok) else (
+                f"broken_ok={b_res.ok} fixed_ok={f_res.ok} "
+                + (f_res.stderr or f_res.stdout).strip()[:200]
+            )
+            results.append((rid, not b_res.ok, f_res.ok, diag))
+    return results
+
+
+def export_distill_pack(
+    out_path: Path,
+    *,
+    skill_path: Path,
+    extra_docs: tuple[Path, ...] = (),
+    examples_dir: Path | None = None,
+    max_example_chars: int = 2500,
+    repair_logs: tuple[Path, ...] = (),
+    include_repairs: bool = True,
+) -> int:
+    """Export a zero-leakage distillation JSONL pack (SKILL.md + train split only).
+
+    Each JSONL record pairs `teacher_messages` (FULL_SKILL system prompt) with
+    `student_messages` (TINY_ANCHOR system prompt) and the verified Blood v0.0.28
+    target completion, ready for Dory S0 / S_offset (O) / OD_KL distillation.
+
+    When `repair_logs` (from `blood-bench run --split train`) are supplied, failed
+    attempts with real Blood compiler diagnostics are converted into masked
+    multi-turn repair records (`mask_prior_assistant_turns=True`) so the initial
+    mistake is conditioned on but excluded from the loss.
+    """
+    collisions = check_train_eval_overlap(ngram=8)
+    if collisions:
+        raise RuntimeError(f"Refusing to export distill pack with train/eval overlap: {collisions[:3]}")
+
+    skill_text = skill_path.read_text(encoding="utf-8").strip()
+    extra_blocks = [
+        p.read_text(encoding="utf-8").strip()
+        for p in extra_docs
+        if p.exists()
+    ]
+    full_context = "\n\n".join([skill_text, *extra_blocks])
+    teacher_sys = (
+        "You are writing valid, self-contained Blood code. Follow the Blood "
+        "language skill below carefully and reply with a single ```blood code block.\n\n"
+        + full_context
+    )
+
+    train_tasks = get_tasks(split=Split.TRAIN)
+    train_by_id = {t.id: t for t in train_tasks}
+    eval_ids = {t.id for t in (*get_tasks(split=Split.EVAL), *get_tasks(split=Split.CONFIRM))}
+
+    records: list[dict[str, object]] = []
+    for task in train_tasks:
+        if not task.reference_solution.strip():
+            continue
+        teacher_msgs = build_messages(task, ContextMode.FULL_SKILL, skill_text=full_context)
+        student_msgs = build_messages(task, ContextMode.TINY_ANCHOR)
+        records.append(
+            {
+                "id": task.id,
+                "kind": "train_task",
+                "split": task.split.value,
+                "family": task.family.value,
+                "mask_prior_assistant_turns": False,
+                "teacher_messages": teacher_msgs,
+                "student_messages": student_msgs,
+                "target_completion": f"```blood\n{task.reference_solution.strip()}\n```",
+            }
+        )
+
+    if include_repairs:
+        for rid, instr, broken, fixed in ANTI_RUST_REPAIRS:
+            user_msg = f"{instr}\n\nBroken code:\n```blood\n{broken}\n```"
+            records.append(
+                {
+                    "id": rid,
+                    "kind": "anti_rust_repair",
+                    "split": Split.TRAIN.value,
+                    "family": "syntax_repair",
+                    "mask_prior_assistant_turns": False,
+                    "teacher_messages": [
+                        {"role": "system", "content": teacher_sys},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "student_messages": [
+                        {"role": "system", "content": TINY_ANCHOR},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "target_completion": f"```blood\n{fixed}\n```",
+                }
+            )
+
+    for log_path in repair_logs:
+        for line in log_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            task_id = str(row.get("task_id", ""))
+            row_split = str(row.get("split", ""))
+            if task_id in eval_ids or row_split in (Split.EVAL.value, Split.CONFIRM.value):
+                raise RuntimeError(
+                    f"Refusing to import held-out task `{task_id}` from repair log {log_path}"
+                )
+            task = train_by_id.get(task_id)
+            if task is None:
+                raise RuntimeError(
+                    f"Repair log {log_path} references unknown non-train task `{task_id}`"
+                )
+            attempts = row.get("attempts", [])
+            passing_code = next(
+                (
+                    str(a.get("extracted_code", "")).strip()
+                    for a in attempts
+                    if a.get("grade", {}).get("check_ok")
+                    and a.get("grade", {}).get("test_ok")
+                    and a.get("grade", {}).get("negative_rejects_ok")
+                ),
+                "",
+            )
+            verified_fix = passing_code or task.reference_solution.strip()
+            if not verified_fix:
+                continue
+            for idx, att in enumerate(attempts, start=1):
+                grade = att.get("grade", {})
+                att_passed = bool(
+                    grade.get("check_ok")
+                    and grade.get("test_ok")
+                    and grade.get("negative_rejects_ok")
+                )
+                if att_passed:
+                    continue
+                broken_code = str(att.get("extracted_code", "")).strip()
+                diag = str(grade.get("diagnostic", "")).strip()
+                if not broken_code or not diag:
+                    continue
+                teacher_msgs = build_messages(
+                    task,
+                    ContextMode.FULL_SKILL,
+                    skill_text=full_context,
+                    prior_code=broken_code,
+                    prior_diagnostic=diag,
+                )
+                student_msgs = build_messages(
+                    task,
+                    ContextMode.TINY_ANCHOR,
+                    prior_code=broken_code,
+                    prior_diagnostic=diag,
+                )
+                records.append(
+                    {
+                        "id": f"repair-log-{task.id}-a{idx}",
+                        "kind": "compiler_repair",
+                        "split": Split.TRAIN.value,
+                        "family": task.family.value,
+                        "source_model": str(row.get("model", "")),
+                        "mask_prior_assistant_turns": True,
+                        "teacher_messages": teacher_msgs,
+                        "student_messages": student_msgs,
+                        "target_completion": f"```blood\n{verified_fix}\n```",
+                    }
+                )
+
+    if examples_dir is not None and examples_dir.is_dir():
+        for ex_path in sorted(examples_dir.glob("*.blood")):
+            body = ex_path.read_text(encoding="utf-8").strip()
+            if not body or (max_example_chars > 0 and len(body) > max_example_chars):
+                continue
+            sigs = [ln.strip() for ln in body.splitlines() if ln.strip().startswith(("pub fn ", "pub struct ", "pub enum ", "pub type ", "pub service "))]
+            sig_hint = "\n".join(sigs[:8])
+            user_msg = (
+                f"Write a concise, idiomatic Blood v0.0.28 program (`{ex_path.name}`) "
+                "implementing these declarations:\n```blood\n" + sig_hint + "\n```"
+                if sig_hint
+                else f"Write a concise, idiomatic Blood v0.0.28 example (`{ex_path.name}`)."
+            )
+            records.append(
+                {
+                    "id": f"example-{ex_path.stem}",
+                    "kind": "example_program",
+                    "split": Split.TRAIN.value,
+                    "family": "bundled_example",
+                    "mask_prior_assistant_turns": False,
+                    "teacher_messages": [
+                        {"role": "system", "content": teacher_sys},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "student_messages": [
+                        {"role": "system", "content": TINY_ANCHOR},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "target_completion": f"```blood\n{body}\n```",
+                }
+            )
+
+    # Verify zero n-gram leakage across ALL exported records (prompts + targets) vs eval split.
+    check_blobs = [
+        (
+            str(r["id"]),
+            " ".join(str(m.get("content", "")) for m in r["student_messages"][1:])  # type: ignore[index]
+            + " "
+            + str(r["target_completion"]),
+        )
+        for r in records
+    ]
+    rec_collisions = check_records_eval_overlap(check_blobs, ngram=12)
+    if rec_collisions:
+        raise RuntimeError(
+            f"Refusing to export distill pack with record/eval overlap: {rec_collisions[:3]}"
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return len(records)

@@ -1,0 +1,803 @@
+"""Self-contained MIT OpenAI-compatible server for Dory 2.0 4B (`blood-bench serve`).
+
+Implements Dory 2.0's native chat and XML tool-calling template (`tools`,
+`assistant.tool_calls`, `role: "tool"`, `<think>` history truncation), parses
+`<tool_call><function=...><parameter=...>` blocks back into standard OpenAI
+`message.tool_calls`, and supports hot-swappable recurrent `S0` and non-decaying
+readout offset (`s_offset` / `O`) adapters across Apple Silicon (MLX) and CUDA
+(PyTorch / Transformers).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import logging
+import re
+import socket
+import struct
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# 1-indexed Gated DeltaProduct recurrent sites in Dory 2.0 4B (11 layers).
+DORY_GDP_SITES: tuple[int, ...] = (15, 17, 19, 22, 24, 26, 29, 31, 33, 36, 38)
+DORY_MODELS: dict[str, int] = {"dory-k4": 4, "dory-k2": 2, "dory-k4-thinking": 4}
+THINKING_MODEL = "dory-k4-thinking"
+
+TOOL_CALL_XML_RE = re.compile(
+    r"<tool_call>\s*<function=([A-Za-z0-9_.-]+)>\s*(.*?)\s*</function>\s*</tool_call>",
+    re.DOTALL,
+)
+PARAM_XML_RE = re.compile(
+    r"<parameter=([A-Za-z0-9_.-]+)>\n?(.*?)\n?</parameter>",
+    re.DOTALL,
+)
+THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+
+
+def _render_extra_keys(mapping: Any, handled: set[str]) -> str:
+    if not isinstance(mapping, dict):
+        return ""
+    out: list[str] = []
+    for key, val in mapping.items():
+        if key in handled:
+            continue
+        if isinstance(val, (dict, list)):
+            rendered = json.dumps(val, ensure_ascii=False)
+        else:
+            rendered = str(val)
+        out.append(f"\n<{key}>{rendered}</{key}>")
+    return "".join(out)
+
+
+def _render_tools_block(tools: list[dict[str, Any]]) -> str:
+    parts = ["# Tools\n\nYou have access to the following functions:\n\n<tools>"]
+    for raw_tool in tools:
+        tool = raw_tool.get("function") if isinstance(raw_tool.get("function"), dict) else raw_tool
+        name = str(tool.get("name", ""))
+        parts.append(f"\n<function>\n<name>{name}</name>")
+        if "description" in tool and tool["description"] is not None:
+            parts.append(f"\n<description>{str(tool['description']).strip()}</description>")
+        parts.append("\n<parameters>")
+        params = tool.get("parameters")
+        if isinstance(params, dict):
+            props = params.get("properties")
+            if isinstance(props, dict):
+                for pname, pfields in props.items():
+                    if not isinstance(pfields, dict):
+                        continue
+                    parts.append("\n<parameter>")
+                    parts.append(f"\n<name>{pname}</name>")
+                    if "type" in pfields:
+                        parts.append(f"\n<type>{pfields['type']}</type>")
+                    if "description" in pfields and pfields["description"] is not None:
+                        parts.append(f"\n<description>{str(pfields['description']).strip()}</description>")
+                    if "enum" in pfields:
+                        parts.append(f"\n<enum>{json.dumps(pfields['enum'], ensure_ascii=False)}</enum>")
+                    parts.append(_render_extra_keys(pfields, {"name", "type", "description", "enum"}))
+                    parts.append("\n</parameter>")
+            parts.append(_render_extra_keys(params, {"type", "properties", "required"}))
+            if "required" in params:
+                parts.append(f"\n<required>{json.dumps(params['required'], ensure_ascii=False)}</required>")
+        parts.append("\n</parameters>")
+        parts.append(_render_extra_keys(tool, {"type", "name", "description", "parameters"}))
+        parts.append("\n</function>")
+    parts.append(
+        "\n</tools>\n\n"
+        "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+        "<tool_call>\n"
+        "<function=example_function_name>\n"
+        "<parameter=example_parameter_1>\n"
+        "value_1\n"
+        "</parameter>\n"
+        "<parameter=example_parameter_2>\n"
+        "This is the value for the second parameter\n"
+        "that can span\n"
+        "multiple lines\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n\n"
+        "<IMPORTANT>\n"
+        "Reminder:\n"
+        "- Function calls MUST follow the specified format: an inner <function=...></function> "
+        "block must be nested within <tool_call></tool_call> XML tags\n"
+        "- Required parameters MUST be specified\n"
+        "- You may provide optional reasoning for your function call in natural language BEFORE "
+        "the function call, but NOT after\n"
+        "- If there is no function call available, answer the question like normal with your "
+        "current knowledge and do not tell the user about function calls\n"
+        "</IMPORTANT>"
+    )
+    return "".join(parts)
+
+
+def _strip_prior_thinking(content: str) -> str:
+    if "</think>" in content:
+        return "<think></think>" + content.rsplit("</think>", 1)[-1]
+    if "<think>" in content:
+        return "<think></think>" + content.split("<think>", 1)[0]
+    return content
+
+
+def render_dory_chat(
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    enable_thinking: bool = False,
+    medium_effort: bool = False,
+    truncate_history_thinking: bool = True,
+    add_generation_prompt: bool = True,
+) -> str:
+    """Render OpenAI chat messages + tools using Dory 2.0's native chat template."""
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages must be a non-empty list")
+
+    valid_roles = {"system", "user", "assistant", "tool"}
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") not in valid_roles:
+            raise ValueError(f"Unsupported message role: {m.get('role') if isinstance(m, dict) else m!r}")
+
+    if messages[0]["role"] == "system":
+        system_message = str(messages[0].get("content") or "")
+        loop_messages = messages[1:]
+    else:
+        system_message = ""
+        loop_messages = messages
+
+    last_user_idx = -1
+    for i, m in enumerate(loop_messages):
+        if m["role"] == "user":
+            last_user_idx = i
+
+    parts: list[str] = ["<|im_start|>system\n", system_message]
+    if tools:
+        if system_message:
+            parts.append("\n\n")
+        parts.append(_render_tools_block(tools))
+    parts.append("<|im_end|>\n")
+
+    n = len(loop_messages)
+    for idx, msg in enumerate(loop_messages):
+        role = msg["role"]
+        if role == "assistant":
+            reasoning = msg.get("reasoning_content")
+            raw_content = msg.get("content")
+            text_content = "" if raw_content is None else str(raw_content)
+            if isinstance(reasoning, str) and reasoning.strip():
+                content = f"<think>\n{reasoning}</think>{text_content}"
+            else:
+                if "<think>" not in text_content and "</think>" not in text_content:
+                    content = "<think></think>" + text_content
+                else:
+                    content = text_content
+
+            tool_calls = msg.get("tool_calls") or []
+            include_content = not (truncate_history_thinking and idx < last_user_idx)
+            if tool_calls:
+                parts.append("<|im_start|>assistant\n")
+                if content.strip():
+                    if include_content:
+                        parts.append(content.strip() + "\n")
+                    else:
+                        stripped = _strip_prior_thinking(content)
+                        if stripped:
+                            parts.append(stripped + "\n")
+                else:
+                    parts.append("<think></think>")
+                for tc in tool_calls:
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    fn_name = str(fn.get("name", ""))
+                    raw_args = fn.get("arguments", {})
+                    if isinstance(raw_args, str):
+                        try:
+                            args_dict = json.loads(raw_args) if raw_args.strip() else {}
+                        except json.JSONDecodeError:
+                            args_dict = {}
+                    elif isinstance(raw_args, dict):
+                        args_dict = raw_args
+                    else:
+                        args_dict = {}
+                    parts.append(f"<tool_call>\n<function={fn_name}>\n")
+                    for arg_k, arg_v in args_dict.items():
+                        if isinstance(arg_v, (dict, list)):
+                            rendered_v = json.dumps(arg_v, ensure_ascii=False)
+                        else:
+                            rendered_v = str(arg_v)
+                        parts.append(f"<parameter={arg_k}>\n{rendered_v}\n</parameter>\n")
+                    parts.append("</function>\n</tool_call>\n")
+                parts.append("<|im_end|>\n")
+            else:
+                if not include_content and "<think>" in content and "</think>" in content:
+                    content = _strip_prior_thinking(content)
+                trimmed = content.strip()
+                parts.append(f"<|im_start|>assistant\n{trimmed}<|im_end|>\n")
+        elif role in ("user", "system"):
+            body = str(msg.get("content") or "")
+            if role == "user" and idx == last_user_idx and medium_effort:
+                body = body + "\n\n{reasoning effort: efficient}"
+            parts.append(f"<|im_start|>{role}\n{body}<|im_end|>\n")
+        elif role == "tool":
+            prev_is_tool = idx > 0 and loop_messages[idx - 1]["role"] == "tool"
+            next_is_tool = idx + 1 < n and loop_messages[idx + 1]["role"] == "tool"
+            if not prev_is_tool:
+                parts.append("<|im_start|>user\n")
+            parts.append(f"<tool_response>\n{str(msg.get('content') or '')}\n</tool_response>\n")
+            if not next_is_tool:
+                parts.append("<|im_end|>\n")
+
+    if add_generation_prompt:
+        if enable_thinking:
+            parts.append("<|im_start|>assistant\n<think>\n")
+        else:
+            parts.append("<|im_start|>assistant\n<think></think>")
+    return "".join(parts)
+
+
+def _coerce_param_value(raw: str, schema_type: str | None) -> Any:
+    if schema_type == "integer":
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return raw
+    if schema_type == "number":
+        try:
+            return float(raw.strip())
+        except ValueError:
+            return raw
+    if schema_type == "boolean":
+        low = raw.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        return raw
+    if schema_type in ("object", "array"):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+    return raw
+
+
+def parse_dory_tool_calls(
+    raw_text: str,
+    tools: list[dict[str, Any]] | None = None,
+    *,
+    thinking: bool = False,
+) -> tuple[str, list[dict[str, Any]], str]:
+    """Parse Dory XML `<tool_call>` blocks and optional `<think>` block from output.
+
+    When `thinking=True`, the generation prompt already ended with `<think>\n`, so
+    the completion begins inside reasoning and normally contains only `</think>`.
+    An unclosed thinking block is treated as truncated reasoning with empty content.
+
+    Returns `(clean_content, openai_tool_calls, reasoning_content)`.
+    """
+    reasoning = ""
+    text = raw_text
+    if thinking:
+        if "</think>" in text:
+            head, text = text.split("</think>", 1)
+            if head.lstrip().startswith("<think>"):
+                head = head.lstrip()[len("<think>") :]
+            reasoning = head.strip()
+        else:
+            head = text.lstrip()
+            if head.startswith("<think>"):
+                head = head[len("<think>") :]
+            return "", [], head.strip()
+    else:
+        think_match = THINK_BLOCK_RE.search(text)
+        if think_match:
+            reasoning = think_match.group(1).strip()
+            text = text[: think_match.start()] + text[think_match.end() :]
+        elif "</think>" in text:
+            head, text = text.split("</think>", 1)
+            reasoning = head.strip()
+
+    schema_types: dict[str, dict[str, str]] = {}
+    for raw_tool in tools or []:
+        fn = raw_tool.get("function") if isinstance(raw_tool.get("function"), dict) else raw_tool
+        fname = str(fn.get("name", ""))
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        if fname and isinstance(props, dict):
+            schema_types[fname] = {
+                str(k): str(v.get("type", ""))
+                for k, v in props.items()
+                if isinstance(v, dict)
+            }
+
+    calls: list[dict[str, Any]] = []
+    for idx, match in enumerate(TOOL_CALL_XML_RE.finditer(text), start=1):
+        fn_name = match.group(1).strip()
+        body = match.group(2)
+        param_types = schema_types.get(fn_name, {})
+        args: dict[str, Any] = {}
+        for pmatch in PARAM_XML_RE.finditer(body):
+            pname = pmatch.group(1).strip()
+            pval = pmatch.group(2)
+            args[pname] = _coerce_param_value(pval, param_types.get(pname))
+        calls.append(
+            {
+                "id": f"call_dory_{idx}_{uuid.uuid4().hex[:8]}",
+                "type": "function",
+                "function": {
+                    "name": fn_name,
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                },
+            }
+        )
+
+    clean_content = TOOL_CALL_XML_RE.sub("", text).strip()
+    return clean_content, calls, reasoning
+
+
+def load_safetensors_f32(path: Path) -> dict[str, tuple[tuple[int, ...], bytes]]:
+    """Pure-stdlib safetensors reader returning `{name: (shape, raw_f32_bytes)}`."""
+    raw = path.read_bytes()
+    if len(raw) < 8:
+        raise ValueError(f"Invalid safetensors file: {path}")
+    header_len = struct.unpack("<Q", raw[:8])[0]
+    header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+    data_base = 8 + header_len
+    out: dict[str, tuple[tuple[int, ...], bytes]] = {}
+    for key, meta in header.items():
+        if key == "__metadata__":
+            continue
+        if meta.get("dtype") != "F32":
+            raise ValueError(f"Expected F32 tensor for {key}, got {meta.get('dtype')}")
+        start, end = meta["data_offsets"]
+        out[key] = (tuple(int(d) for d in meta["shape"]), raw[data_base + start : data_base + end])
+    return out
+
+
+def parse_adapter_spec(value: str) -> tuple[str, str, Path]:
+    """Parse `NAME=[s0:|s_offset:]PATH` adapter specs."""
+    name, sep, spec = value.partition("=")
+    if not sep or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        raise argparse.ArgumentTypeError("Expected NAME=[s0:|s_offset:]PATH")
+    kind, colon, path_str = spec.partition(":")
+    if not colon:
+        kind, path_str = "s_offset", spec
+    if kind not in ("s0", "s_offset") or not path_str:
+        raise argparse.ArgumentTypeError("Expected s0:PATH or s_offset:PATH")
+    return name, kind, Path(path_str)
+
+
+@dataclass(frozen=True)
+class ChatRequest:
+    model: str
+    k: int
+    prompt: str
+    tools: list[dict[str, Any]]
+    max_tokens: int
+    temperature: float
+    top_p: float
+    seed: int | None
+    thinking: bool
+    adapter: str
+
+
+class UnknownModelError(ValueError):
+    pass
+
+
+def parse_chat_request(body: Any, adapters: tuple[str, ...] = ()) -> ChatRequest:
+    if not isinstance(body, dict):
+        raise ValueError("Expected a JSON object")
+    model = body.get("model")
+    if not isinstance(model, str):
+        raise UnknownModelError("Unknown model")
+    base, sep, adapter = model.partition(":")
+    if base not in DORY_MODELS or (sep and adapter not in adapters):
+        raise UnknownModelError(f"Unknown model: {model}")
+    tools = body.get("tools") or []
+    if not isinstance(tools, list):
+        raise ValueError("tools must be a list")
+    thinking = base == THINKING_MODEL
+    prompt = render_dory_chat(
+        body.get("messages"),
+        tools=tools,
+        enable_thinking=thinking,
+        medium_effort=thinking,
+    )
+    limit = body.get("max_completion_tokens", body.get("max_tokens", 1024))
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("max_tokens must be a positive integer")
+    temp = float(body.get("temperature", 0.0))
+    top_p = float(body.get("top_p", 1.0))
+    seed = body.get("seed")
+    if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool)):
+        raise ValueError("seed must be an integer")
+    return ChatRequest(
+        model=model,
+        k=DORY_MODELS[base],
+        prompt=prompt,
+        tools=tools,
+        max_tokens=min(limit, 8192 if thinking else 4096),
+        temperature=temp,
+        top_p=top_p,
+        seed=seed,
+        thinking=thinking,
+        adapter=adapter,
+    )
+
+
+class BaseDoryBackend:
+    """Minimal backend contract implemented by MLX (macOS) and PyTorch/CUDA (Linux)."""
+
+    adapters: tuple[str, ...] = ()
+
+    def generate(self, req: ChatRequest) -> tuple[str, int, int, str]:
+        """Return `(raw_text, prompt_tokens, completion_tokens, finish_reason)`."""
+        raise NotImplementedError
+
+
+def _read_offset_mlx(query: Any, offset: Any) -> Any:
+    b, t, hk, dk = query.shape
+    hv, dv, _ = offset.shape
+    weights = offset.reshape(hk, -1, dk).swapaxes(-1, -2)
+    result = query.swapaxes(1, 2) @ weights
+    return result.swapaxes(1, 2).reshape(b, t, hv, dv)
+
+
+def _offset_gdp_mlx(m: Any, offset: Any, x: Any, mask: Any, cache: Any) -> Any:
+    import mlx.core as mx
+    from mlx import nn
+    from mlx_lm.models.gated_delta import gated_delta_kernel, normalize_qk
+
+    if mask is not None or cache is None:
+        raise ValueError("Expected an unpadded serving cache")
+    b, t, _ = x.shape
+    steps, hk, hv, dk, dv = m.m, m.hk, m.hv, m.dk, m.dv
+    tail, state = cache[0], cache[1]
+    keep = m.kernel_size - 1
+    if tail is None:
+        tail = mx.zeros((b, keep, m.conv_dim), x.dtype)
+    mixed = mx.concatenate([m.v_proj(x), m.k_proj(x), m.q_proj(x)], -1)
+    conv_in = mx.concatenate([tail, mixed], axis=1)
+    cache[0] = mx.contiguous(conv_in[:, -keep:])
+    conv = nn.silu(m.conv1d(conv_in))
+    v, k, q = mx.split(conv, [steps * m.vd, steps * (m.vd + m.kd)], -1)
+    v = v.reshape(b, t * steps, hv, dv)
+    k = k.reshape(b, t * steps, hk, dk)
+    q, k = normalize_qk(q.reshape(b, t, 1, hk, dk), k, inv_scale=dk**-0.5, eps=1e-6)
+    q = q.astype(mx.float32)
+    zeros = mx.zeros((b, t, steps - 1, hk, dk), q.dtype)
+    virtual = mx.concatenate([zeros, q], axis=2).reshape(k.shape)
+    a = m.a_proj(x).astype(mx.float32)
+    decay = mx.exp(-mx.exp(m.A_log.astype(mx.float32)) * nn.softplus(a + m.dt_bias))
+    ones = mx.ones((b, t, steps - 1, hv), mx.float32)
+    g = mx.concatenate([decay[:, :, None], ones], axis=2).reshape(b, t * steps, hv)
+    beta = mx.sigmoid(m.b_proj(x)).reshape(b, t * steps, hv)
+    if state is None:
+        state = mx.zeros((b, hv, dv, dk), mx.float32)
+    base, cache[1] = gated_delta_kernel(virtual, k, v, g, beta, state)
+    cache.advance(t)
+    out = base[:, steps - 1 :: steps] + _read_offset_mlx(q[:, :, 0], offset)
+    out = out.reshape(b, t, m.vd).astype(x.dtype)
+    y = out.astype(mx.float32) * nn.silu(m.z_proj(x).astype(mx.float32))
+    y = mx.fast.rms_norm(y.reshape(b, t, hk, -1), None, m.eps)
+    return m.out_proj((y.reshape(b, t, m.vd) * m.norm.weight).astype(x.dtype))
+
+
+class MLXDoryBackend(BaseDoryBackend):
+    """Apple Silicon MLX backend for Dory 2.0 4B with S0 and O (s_offset) hooks."""
+
+    def __init__(
+        self,
+        model_dir: Path,
+        *,
+        s0_path: Path | None = None,
+        s_offset_path: Path | None = None,
+        adapters: tuple[tuple[str, str, Path], ...] = (),
+    ) -> None:
+        import mlx.core as mx
+        import mlx_lm
+        import numpy as np
+
+        self._mx = mx
+        self._np = np
+        self._lock = threading.Lock()
+        self.model, self.tokenizer = mlx_lm.load(
+            str(model_dir),
+            tokenizer_config={"trust_remote_code": True},
+            trust_remote_code=True,
+        )
+        self.eos_ids = set(getattr(self.tokenizer, "eos_token_ids", []) or [])
+        if getattr(self.tokenizer, "eos_token_id", None) is not None:
+            self.eos_ids.add(int(self.tokenizer.eos_token_id))
+
+        def _load_dict(p: Path | None) -> dict[str, Any] | None:
+            if p is None:
+                return None
+            raw_map = load_safetensors_f32(p)
+            arrays = {
+                k: mx.array(np.frombuffer(buf, dtype=np.float32).reshape(shape).copy())
+                for k, (shape, buf) in raw_map.items()
+            }
+            mx.eval(arrays)
+            return arrays
+
+        self.default_pair = (_load_dict(s0_path), _load_dict(s_offset_path))
+        self._adapter_map: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+        for name, kind, path in adapters:
+            arrs = _load_dict(path)
+            self._adapter_map[name] = (arrs, None) if kind == "s0" else (None, arrs)
+        self.adapters = tuple(self._adapter_map.keys())
+
+    @contextmanager
+    def _apply_offsets(self, offsets: dict[str, Any] | None):
+        from functools import partial
+
+        saved = []
+        try:
+            if offsets is not None:
+                for site in DORY_GDP_SITES:
+                    layer = self.model.model.layers[site - 1]
+                    mixer = layer.mixer
+                    saved.append((layer, mixer))
+                    layer.mixer = partial(_offset_gdp_mlx, mixer, offsets[f"p{site}"])
+            yield
+        finally:
+            for layer, mixer in saved:
+                layer.mixer = mixer
+
+    def generate(self, req: ChatRequest) -> tuple[str, int, int, str]:
+        mx = self._mx
+        from mlx_lm.sample_utils import apply_top_p
+
+        s0, offsets = self._adapter_map[req.adapter] if req.adapter else self.default_pair
+        tokens = self.tokenizer.encode(req.prompt, add_special_tokens=False)
+        with self._lock:
+            if hasattr(self.model, "set_loops"):
+                self.model.set_loops(req.k)
+            cache = self.model.make_cache()
+            if s0 is not None:
+                for site in DORY_GDP_SITES:
+                    key = f"p{site}"
+                    if key in s0 and site - 1 < len(cache):
+                        cache[site - 1][1] = mx.broadcast_to(s0[key][None, ...], (1, *s0[key].shape))
+            key = mx.random.key((req.seed or 421) % 2**64)
+            generated: list[int] = []
+            finish_reason = "length"
+            with self._apply_offsets(offsets):
+                chunk = 512
+                hidden = None
+                for i in range(0, len(tokens), chunk):
+                    hidden = self.model(mx.array([tokens[i : i + chunk]]), cache=cache)
+                    if i + chunk < len(tokens):
+                        mx.eval([c.state for c in cache])
+                logits = hidden[:, -1]
+                for _ in range(req.max_tokens):
+                    if req.temperature == 0 or req.top_p == 0:
+                        tok_id = int(mx.argmax(logits, axis=-1).item())
+                    else:
+                        scaled = logits.astype(mx.float32) / req.temperature
+                        if req.top_p < 1.0:
+                            logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+                            scaled = apply_top_p(logp, req.top_p)
+                        key, draw = mx.random.split(key)
+                        tok_id = int(mx.random.categorical(scaled, axis=-1, key=draw).item())
+                    if tok_id in self.eos_ids:
+                        finish_reason = "stop"
+                        break
+                    generated.append(tok_id)
+                    logits = self.model(mx.array([[tok_id]]), cache=cache)[:, -1]
+            text = self.tokenizer.decode(generated, skip_special_tokens=False)
+            return text, len(tokens), len(generated), finish_reason
+
+
+class TorchDoryBackend(BaseDoryBackend):
+    """CUDA / PyTorch Transformers backend for RTX 4090 and RTX PRO 6000 96GB."""
+
+    def __init__(
+        self,
+        model_id_or_dir: str,
+        *,
+        s0_path: Path | None = None,
+        s_offset_path: Path | None = None,
+        adapters: tuple[tuple[str, str, Path], ...] = (),
+    ) -> None:
+        for p in (s0_path, s_offset_path, *(path for _, _, path in adapters)):
+            if p is not None and not Path(p).is_file():
+                raise FileNotFoundError(f"Adapter file not found: {p}")
+        if s0_path is not None or s_offset_path is not None or adapters:
+            raise NotImplementedError(
+                "TorchDoryBackend S0/s_offset hooks are not yet implemented; "
+                "refusing to silently serve the frozen base under an adapter name."
+            )
+
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        self._torch = torch
+        self._lock = threading.Lock()
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id_or_dir, trust_remote_code=True)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_id_or_dir,
+            trust_remote_code=True,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+        )
+        self.model.eval()
+        self.adapters = ()
+
+    def generate(self, req: ChatRequest) -> tuple[str, int, int, str]:
+        if req.adapter:
+            raise NotImplementedError(f"TorchDoryBackend does not support adapter `{req.adapter}` yet.")
+        torch = self._torch
+        with self._lock:
+            if hasattr(self.model, "set_loops"):
+                self.model.set_loops(req.k)
+            elif req.k != 4:
+                raise NotImplementedError(f"Model does not expose set_loops() for k={req.k}")
+            if req.seed is not None:
+                torch.manual_seed(req.seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(req.seed)
+            enc = self.tokenizer(req.prompt, return_tensors="pt", add_special_tokens=False)
+            input_ids = enc["input_ids"].to(self.model.device)
+            prompt_len = int(input_ids.shape[1])
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": req.max_tokens,
+                "do_sample": req.temperature > 0.0,
+            }
+            if req.temperature > 0.0:
+                gen_kwargs["temperature"] = req.temperature
+                gen_kwargs["top_p"] = req.top_p
+            with torch.no_grad():
+                out_ids = self.model.generate(input_ids, **gen_kwargs)
+            new_ids = out_ids[0, prompt_len:]
+            text = self.tokenizer.decode(new_ids, skip_special_tokens=False)
+            finish_reason = "length" if len(new_ids) >= req.max_tokens else "stop"
+            return text, prompt_len, int(len(new_ids)), finish_reason
+
+
+def handle_chat_completion(body: Any, backend: BaseDoryBackend) -> tuple[int, dict[str, Any]]:
+    """Process one OpenAI `/v1/chat/completions` JSON payload without requiring a socket."""
+    try:
+        req = parse_chat_request(body, adapters=backend.adapters)
+    except UnknownModelError as exc:
+        return 404, {"error": {"message": str(exc), "type": "invalid_request_error"}}
+    except ValueError as exc:
+        return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}
+
+    try:
+        raw_text, prompt_toks, comp_toks, finish_reason = backend.generate(req)
+    except Exception as exc:
+        logger.exception("Generation failed")
+        return 500, {"error": {"message": f"Generation failed: {exc}", "type": "server_error"}}
+
+    content, tool_calls, reasoning = parse_dory_tool_calls(
+        raw_text, tools=req.tools, thinking=req.thinking
+    )
+    message: dict[str, Any] = {"role": "assistant", "content": content}
+    if reasoning:
+        message["reasoning_content"] = reasoning
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+        finish_reason = "tool_calls"
+
+    return (
+        200,
+        {
+            "id": "chatcmpl-" + uuid.uuid4().hex,
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": req.model,
+            "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            "usage": {
+                "prompt_tokens": prompt_toks,
+                "completion_tokens": comp_toks,
+                "total_tokens": prompt_toks + comp_toks,
+            },
+        },
+    )
+
+
+class _DoryHTTPHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        logger.info("%s - " + fmt, self.address_string(), *args)
+
+    def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_error(self, message: str, status: int = 400) -> None:
+        self._send_json({"error": {"message": message, "type": "invalid_request_error"}}, status)
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            self._send_json({"status": "ok", "models": list(DORY_MODELS)})
+            return
+        if self.path == "/v1/models":
+            names = list(DORY_MODELS)
+            for adapter in self.server.backend.adapters:  # type: ignore[attr-defined]
+                names.extend(f"{base}:{adapter}" for base in DORY_MODELS)
+            self._send_json(
+                {
+                    "object": "list",
+                    "data": [
+                        {"id": name, "object": "model", "owned_by": "blood-bench", "created": 0}
+                        for name in names
+                    ],
+                }
+            )
+            return
+        self._send_error("Unknown endpoint", 404)
+
+    def do_POST(self) -> None:
+        if self.path != "/v1/chat/completions":
+            self._send_error("Unknown endpoint", 404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4 * 1024 * 1024:
+                self._send_error("Expected JSON body up to 4 MiB")
+                return
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_error(str(exc), 400)
+            return
+
+        status, payload = handle_chat_completion(body, self.server.backend)  # type: ignore[attr-defined]
+        self._send_json(payload, status=status)
+
+
+class DoryHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, host: str, port: int, backend: BaseDoryBackend) -> None:
+        addr = ipaddress.ip_address("127.0.0.1" if host == "localhost" else host)
+        if not addr.is_loopback:
+            raise ValueError("DoryHTTPServer binds to loopback addresses only")
+        self.address_family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+        self.backend = backend
+        super().__init__((str(addr), port), _DoryHTTPHandler)
+
+
+def build_backend(
+    *,
+    backend: str,
+    model_dir: str,
+    s0_path: Path | None = None,
+    s_offset_path: Path | None = None,
+    adapters: tuple[tuple[str, str, Path], ...] = (),
+) -> BaseDoryBackend:
+    selected = backend
+    if selected == "auto":
+        try:
+            import mlx.core  # noqa: F401
+
+            selected = "mlx"
+        except ImportError:
+            selected = "torch"
+    if selected == "mlx":
+        return MLXDoryBackend(
+            Path(model_dir),
+            s0_path=s0_path,
+            s_offset_path=s_offset_path,
+            adapters=adapters,
+        )
+    if selected == "torch":
+        return TorchDoryBackend(
+            model_dir,
+            s0_path=s0_path,
+            s_offset_path=s_offset_path,
+            adapters=adapters,
+        )
+    raise ValueError(f"Unsupported backend: {backend}")
