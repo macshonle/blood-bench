@@ -205,3 +205,114 @@ def test_dory_train_all_wave1_arms_and_combined_serving(tmp_path: Path) -> None:
         )
         assert status == 200
         assert resp["usage"]["completion_tokens"] <= 3
+
+
+def test_dory_logits_start_and_teacher_cache_and_opencode_sft(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from blood_bench.dory_torch import DoryTorchModel
+    from blood_bench.dory_train import DoryTrainConfig, train_dory_adapter
+
+    model = DoryTorchModel.tiny(seed=5)
+    tok = _ByteTokenizer()
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
+    full_logits = model(ids, passes=2)
+    sliced_logits = model(ids, passes=2, logits_start=4)
+    assert torch.allclose(full_logits[:, 4:, :], sliced_logits, atol=1e-6)
+
+    distill = _write_tiny_distill(tmp_path / "distill.jsonl", split="train")
+    cache_path = tmp_path / "teacher_topk.pt"
+    meta1 = train_dory_adapter(
+        model,
+        tok,
+        DoryTrainConfig(
+            arm="s0",
+            out_path=tmp_path / "s0.safetensors",
+            distill_path=distill,
+            teacher_cache_path=cache_path,
+            loss="kl",
+            passes=2,
+            epochs=1,
+            grad_accum=1,
+            top_k=16,
+            grad_checkpoint=False,
+            max_seq_len=256,
+        ),
+    )
+    assert cache_path.is_file()
+    assert meta1["teacher_cache_hit"] is False
+
+    meta2 = train_dory_adapter(
+        model,
+        tok,
+        DoryTrainConfig(
+            arm="s0+d",
+            out_path=tmp_path / "s0_d.safetensors",
+            distill_path=distill,
+            teacher_cache_path=cache_path,
+            loss="kl",
+            passes=2,
+            epochs=1,
+            grad_accum=1,
+            top_k=16,
+            lora_rank=2,
+            lora_scope="recurrent_bridge",
+            grad_checkpoint=False,
+            max_seq_len=256,
+        ),
+    )
+    assert meta2["teacher_cache_hit"] is True
+    assert meta2["adapter_kind"] == "bundle"
+
+    # Mismatched top_k must fail fast instead of silently loading stale logits.
+    with pytest.raises(ValueError, match="metadata mismatch"):
+        train_dory_adapter(
+            model,
+            tok,
+            DoryTrainConfig(
+                arm="s0",
+                out_path=tmp_path / "bad_cache.safetensors",
+                distill_path=distill,
+                teacher_cache_path=cache_path,
+                loss="kl",
+                passes=2,
+                epochs=1,
+                top_k=8,
+                grad_checkpoint=False,
+                max_seq_len=256,
+            ),
+        )
+
+    # OpenCode SFT JSONL (`messages`, `split="train"`) trains cleanly on Dory under CE.
+    oc = tmp_path / "opencode_sft.jsonl"
+    oc.write_text(
+        json.dumps(
+            {
+                "uuid": "oc-dory-1",
+                "split": "train",
+                "messages": [
+                    {"role": "user", "content": "Inspect main.blood before editing."},
+                    {"role": "assistant", "content": "<tool_call><function=read></function></tool_call>"},
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    oc_meta = train_dory_adapter(
+        model,
+        tok,
+        DoryTrainConfig(
+            arm="d",
+            out_path=tmp_path / "d_oc.safetensors",
+            distill_path=oc,
+            loss="ce",
+            passes=2,
+            epochs=1,
+            grad_accum=1,
+            lora_rank=2,
+            lora_scope="recurrent_bridge",
+            grad_checkpoint=False,
+            max_seq_len=256,
+        ),
+    )
+    assert oc_meta["adapter_kind"] == "lora"

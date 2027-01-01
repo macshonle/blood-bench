@@ -630,6 +630,7 @@ class DoryTorchModel(nn.Module):
         s_offset: dict[str, torch.Tensor] | None = None,
         lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None = None,
         grad_checkpoint: bool = False,
+        logits_start: int | None = None,
     ) -> torch.Tensor:
         k = self.n_loops if passes is None else int(passes)
         if cache is not None and cache.loops != k:
@@ -679,6 +680,8 @@ class DoryTorchModel(nn.Module):
         h = state
         for idx in range(hi, self.cfg.num_hidden_layers):
             h = run_layer(idx, h, cond, 0)
+        if logits_start is not None:
+            h = h[:, logits_start:, :]
         h = self.norm_f(h)
         if self.lm_head is None:
             return F.linear(h, self.embed_tokens.weight)

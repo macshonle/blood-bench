@@ -890,7 +890,7 @@ def export_distill_pack(
     )
     opencode_teacher_sys = (
         "You are a coding agent editing a Blood v0.0.28 repository with OpenCode tools "
-        "(`read`, `edit`, `shell`). Use exact `old_string`/`new_string` patches and follow "
+        "(`read`, `edit`, `shell`). Use exact `oldString`/`newString` patches and follow "
         "the Blood language skill below carefully.\n\n" + full_context
     )
     opencode_student_sys = (
@@ -1027,7 +1027,7 @@ def export_distill_pack(
                     )
                     fix_edit = _format_tool_call_xml(
                         "edit",
-                        {"path": "main.blood", "old_string": broken_code, "new_string": verified_fix},
+                        {"path": "main.blood", "oldString": broken_code, "newString": verified_fix},
                     )
                     records.append(
                         {
@@ -1167,7 +1167,7 @@ def export_distill_pack(
                         read_resp = f"Tool `read` output for `{rel_name}`:\n{_format_numbered_read(stubbed_file)}"
                         edit_call = _format_tool_call_xml(
                             "edit",
-                            {"path": rel_name, "old_string": stub_fn, "new_string": full_fn},
+                            {"path": rel_name, "oldString": stub_fn, "newString": full_fn},
                         )
                         records.append(
                             {

@@ -56,6 +56,7 @@ class NemotronTrainConfig:
     out_path: Path
     distill_path: Path | None = None
     skill_path: Path | None = None
+    teacher_cache_path: Path | None = None
     loss: str = "kl"  # "kl" or "ce"
     student_mode: str = "tiny_anchor"  # "tiny_anchor" or "no_anchor"
     epochs: int = 4
@@ -363,16 +364,40 @@ def train_nemotron_adapter(
 
     teacher_topk: list[tuple[torch.Tensor, torch.Tensor]] | None = None
     teacher_precompute_s = 0.0
+    teacher_cache_hit = False
     if cfg.loss == "kl":
         t0 = time.perf_counter()
-        teacher_topk = _precompute_nemotron_teacher_topk(
-            model,
-            tokenizer,
-            records,
-            student_mode=cfg.student_mode,
-            top_k=cfg.top_k,
-            max_seq_len=cfg.max_seq_len,
-        )
+        cache_key = {
+            "family": "nemotron_h_mamba2",
+            "distill_sha256": distill_sha256,
+            "num_records": len(records),
+            "student_mode": cfg.student_mode,
+            "top_k": int(cfg.top_k),
+            "max_seq_len": int(cfg.max_seq_len),
+        }
+        if cfg.teacher_cache_path is not None and cfg.teacher_cache_path.is_file():
+            payload = torch.load(cfg.teacher_cache_path, map_location="cpu", weights_only=True)
+            if payload.get("meta") != cache_key:
+                raise ValueError(
+                    f"Teacher cache metadata mismatch at {cfg.teacher_cache_path}: "
+                    f"got {payload.get('meta')}, expected {cache_key}"
+                )
+            teacher_topk = list(payload["topk"])
+            teacher_cache_hit = True
+        else:
+            teacher_topk = _precompute_nemotron_teacher_topk(
+                model,
+                tokenizer,
+                records,
+                student_mode=cfg.student_mode,
+                top_k=cfg.top_k,
+                max_seq_len=cfg.max_seq_len,
+            )
+            if cfg.teacher_cache_path is not None:
+                cfg.teacher_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_cache = cfg.teacher_cache_path.with_suffix(cfg.teacher_cache_path.suffix + ".tmp")
+                torch.save({"meta": cache_key, "topk": teacher_topk}, tmp_cache)
+                tmp_cache.replace(cfg.teacher_cache_path)
         teacher_precompute_s = round(time.perf_counter() - t0, 3)
 
     parts = cfg.arm.split("+")
@@ -594,6 +619,8 @@ def train_nemotron_adapter(
         "total_trainable_params": total_n,
         "fp32_mib": round(total_n * 4 / (1024 * 1024), 3),
         "teacher_precompute_s": teacher_precompute_s,
+        "teacher_cache_hit": teacher_cache_hit,
+        "teacher_cache_path": str(cfg.teacher_cache_path) if cfg.teacher_cache_path is not None else None,
         "cuda_memory": cuda_mem,
         "epochs_log": epoch_metrics,
         "telemetry": telemetry,

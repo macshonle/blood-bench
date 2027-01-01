@@ -381,4 +381,6 @@ def test_export_distill_source_dir_chunking_and_opencode_style(tmp_path: Path) -
     assert all("ignored.blood" not in str(r.get("source_file", "")) for r in src_rows)
     assert all(r["mask_prior_assistant_turns"] is True for r in oc_rows)
     assert all("<function=edit>" in r["target_completion"] for r in oc_rows)
+    assert all("<parameter=oldString>" in r["target_completion"] for r in oc_rows)
+    assert all("<parameter=newString>" in r["target_completion"] for r in oc_rows)
     assert all("// TODO: implement" in r["student_messages"][-1]["content"] for r in oc_rows)

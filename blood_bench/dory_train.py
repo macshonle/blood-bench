@@ -53,6 +53,7 @@ class DoryTrainConfig:
     out_path: Path
     distill_path: Path | None = None
     skill_path: Path | None = None
+    teacher_cache_path: Path | None = None
     loss: str = "kl"  # "kl" or "ce"
     student_mode: str = "tiny_anchor"  # "tiny_anchor" or "no_anchor"
     passes: int = 4
@@ -347,31 +348,73 @@ def train_dory_adapter(
     records = _load_train_records(cfg.distill_path, max_records=cfg.max_records)
     distill_sha256 = hashlib.sha256(cfg.distill_path.read_bytes()).hexdigest()
 
-    # Encode student sequences upfront.
+    if cfg.loss == "kl" and not all("teacher_messages" in r for r in records):
+        raise ValueError(
+            "loss='kl' requires Blood distillation records with 'teacher_messages'; "
+            "use --loss ce for OpenCode SFT JSONL"
+        )
+
+    # Encode student sequences upfront (supports both Blood distill records and OpenCode SFT `messages`).
     student_examples: list[tuple[list[int], list[int]]] = []
     for rec in records:
-        s_msgs = _student_messages_for_mode(rec["student_messages"], cfg.student_mode)
+        if "target_completion" in rec:
+            s_msgs = _student_messages_for_mode(rec["student_messages"], cfg.student_mode)
+            target_text = str(rec["target_completion"])
+        elif "messages" in rec:
+            raw_msgs = list(rec["messages"])
+            last_asst = max((i for i, m in enumerate(raw_msgs) if m.get("role") == "assistant"), default=-1)
+            if last_asst <= 0:
+                raise ValueError(f"OpenCode SFT record {rec.get('uuid')!r} has no assistant target turn")
+            s_msgs = raw_msgs[:last_asst]
+            target_text = str(raw_msgs[last_asst].get("content") or "")
+        else:
+            raise ValueError("Training record must contain either 'target_completion' or 'messages'")
         student_examples.append(
             _encode_example(
                 tokenizer,
                 s_msgs,
-                str(rec["target_completion"]),
+                target_text,
                 max_seq_len=cfg.max_seq_len,
             )
         )
 
     teacher_topk: list[tuple[torch.Tensor, torch.Tensor]] | None = None
     teacher_precompute_s = 0.0
+    teacher_cache_hit = False
     if cfg.loss == "kl":
         t0 = time.perf_counter()
-        teacher_topk = _precompute_teacher_topk(
-            model,
-            tokenizer,
-            records,
-            passes=cfg.passes,
-            top_k=cfg.top_k,
-            max_seq_len=cfg.max_seq_len,
-        )
+        cache_key = {
+            "family": "dory2",
+            "distill_sha256": distill_sha256,
+            "num_records": len(records),
+            "passes": int(cfg.passes),
+            "top_k": int(min(cfg.top_k, model.cfg.vocab_size)),
+            "max_seq_len": int(cfg.max_seq_len),
+            "vocab_size": int(model.cfg.vocab_size),
+        }
+        if cfg.teacher_cache_path is not None and cfg.teacher_cache_path.is_file():
+            payload = torch.load(cfg.teacher_cache_path, map_location="cpu", weights_only=True)
+            if payload.get("meta") != cache_key:
+                raise ValueError(
+                    f"Teacher cache metadata mismatch at {cfg.teacher_cache_path}: "
+                    f"got {payload.get('meta')}, expected {cache_key}"
+                )
+            teacher_topk = list(payload["topk"])
+            teacher_cache_hit = True
+        else:
+            teacher_topk = _precompute_teacher_topk(
+                model,
+                tokenizer,
+                records,
+                passes=cfg.passes,
+                top_k=cfg.top_k,
+                max_seq_len=cfg.max_seq_len,
+            )
+            if cfg.teacher_cache_path is not None:
+                cfg.teacher_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_cache = cfg.teacher_cache_path.with_suffix(cfg.teacher_cache_path.suffix + ".tmp")
+                torch.save({"meta": cache_key, "topk": teacher_topk}, tmp_cache)
+                tmp_cache.replace(cfg.teacher_cache_path)
         teacher_precompute_s = round(time.perf_counter() - t0, 3)
 
     # Allocate trainable parameters strictly for the requested arm.
@@ -468,8 +511,9 @@ def train_dory_adapter(
                 s_offset=o_params,
                 lora=lora_params,
                 grad_checkpoint=cfg.grad_checkpoint,
+                logits_start=p_len - 1,
             )
-            pred_logits = logits[0, p_len - 1 : p_len - 1 + t_len, :].float()
+            pred_logits = logits[0, :t_len, :].float()
 
             if cfg.loss == "kl":
                 assert teacher_topk is not None
@@ -608,6 +652,8 @@ def train_dory_adapter(
         "total_trainable_params": total_n,
         "fp32_mib": round(total_n * 4 / (1024 * 1024), 3),
         "teacher_precompute_s": teacher_precompute_s,
+        "teacher_cache_hit": teacher_cache_hit,
+        "teacher_cache_path": str(cfg.teacher_cache_path) if cfg.teacher_cache_path is not None else None,
         "fla_chunk_gdr": fla_chunk_gdr_available(),
         "cuda_memory": cuda_mem,
         "epochs_log": epoch_metrics,

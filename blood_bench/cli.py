@@ -226,6 +226,12 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("--out", type=Path, required=True, help="Output .safetensors path (also writes .meta.json)")
     p_tr.add_argument("--distill-path", type=Path, default=Path("runs/blood_v0_0_28_distill.jsonl"))
     p_tr.add_argument("--skill-path", type=Path, default=_default_skill_path())
+    p_tr.add_argument(
+        "--teacher-cache",
+        type=Path,
+        default=None,
+        help="Optional .pt path to save/reuse precomputed teacher top-k logits across arms",
+    )
     p_tr.add_argument("--loss", choices=["kl", "ce"], default="kl", help="Top-k raw-logit KL or hard-label CE")
     p_tr.add_argument("--student-mode", choices=["tiny_anchor", "no_anchor"], default="tiny_anchor")
     p_tr.add_argument("--passes", type=int, default=4, choices=[1, 2, 3, 4])
@@ -283,6 +289,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ntr.add_argument("--out", type=Path, required=True)
     p_ntr.add_argument("--distill-path", type=Path, default=Path("runs/blood_v0_0_28_distill.jsonl"))
     p_ntr.add_argument("--skill-path", type=Path, default=_default_skill_path())
+    p_ntr.add_argument(
+        "--teacher-cache",
+        type=Path,
+        default=None,
+        help="Optional .pt path to save/reuse precomputed teacher top-k logits across arms",
+    )
     p_ntr.add_argument("--loss", choices=["kl", "ce"], default="kl")
     p_ntr.add_argument("--student-mode", choices=["tiny_anchor", "no_anchor"], default="tiny_anchor")
     p_ntr.add_argument("--epochs", type=int, default=4)
@@ -878,6 +890,7 @@ def main(argv: list[str] | None = None) -> int:
             out_path=args.out,
             distill_path=args.distill_path,
             skill_path=args.skill_path,
+            teacher_cache_path=args.teacher_cache,
             loss=args.loss,
             student_mode=args.student_mode,
             passes=args.passes,
@@ -947,6 +960,7 @@ def main(argv: list[str] | None = None) -> int:
             out_path=args.out,
             distill_path=args.distill_path,
             skill_path=args.skill_path,
+            teacher_cache_path=args.teacher_cache,
             loss=args.loss,
             student_mode=args.student_mode,
             epochs=args.epochs,

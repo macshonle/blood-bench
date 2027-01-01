@@ -73,7 +73,8 @@ def test_nemotron_s0_snapshot_and_kl_training(tmp_path: Path) -> None:
     assert st_meta["family"] == "nemotron_h_mamba2"
     assert sorted(raw.keys()) == ["m0", "m2", "m5"]
 
-    # 2. Joint O + layer-disjoint LoRA D with KL loss
+    # 2. Joint O + layer-disjoint LoRA D with KL loss (writes teacher cache)
+    cache_path = tmp_path / "nem_teacher_topk.pt"
     od_out = tmp_path / "o_d.safetensors"
     od_meta = train_nemotron_adapter(
         model,
@@ -82,6 +83,7 @@ def test_nemotron_s0_snapshot_and_kl_training(tmp_path: Path) -> None:
             arm="o+d",
             out_path=od_out,
             distill_path=distill,
+            teacher_cache_path=cache_path,
             loss="kl",
             epochs=3,
             lr=1e-2,
@@ -92,11 +94,35 @@ def test_nemotron_s0_snapshot_and_kl_training(tmp_path: Path) -> None:
             lora_placement="disjoint",
         ),
     )
+    assert cache_path.is_file()
+    assert od_meta["teacher_cache_hit"] is False
     assert od_out.is_file()
     assert od_meta["adapter_kind"] == "bundle"
     assert od_meta["o_params"] == 3 * (4 * 8 * 16)
     assert od_meta["lora_params"] > 0
     assert od_meta["epochs_log"][-1]["mean_loss"] < od_meta["epochs_log"][0]["mean_loss"]
+
+    # 3. Reuse teacher cache cleanly for s0+d
+    s0d_meta = train_nemotron_adapter(
+        model,
+        tok,
+        NemotronTrainConfig(
+            arm="s0+d",
+            out_path=tmp_path / "s0_d.safetensors",
+            distill_path=distill,
+            teacher_cache_path=cache_path,
+            loss="kl",
+            epochs=1,
+            lr=1e-2,
+            lora_lr=5e-3,
+            grad_accum=1,
+            top_k=16,
+            lora_rank=4,
+            lora_placement="disjoint",
+        ),
+    )
+    assert s0d_meta["teacher_cache_hit"] is True
+    assert s0d_meta["adapter_kind"] == "bundle"
 
     raw_od, _ = load_safetensors_with_meta(od_out)
     # Disjoint placement must not attach LoRA to Mamba layers 0, 2, or 5.
