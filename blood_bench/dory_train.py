@@ -44,7 +44,8 @@ from .dory_torch import (
     iter_lora_targets,
 )
 from .telemetry import RunTelemetryTracker
-from .supervision import supervised_turns
+from .supervision import encode_text, supervised_turns
+from .training_checks import Example, teacher_targets, window_size
 
 VALID_ARMS: tuple[str, ...] = ("s0_snapshot", "s0", "o", "s0+o", "d", "s0+d", "o+d", "s0+o+d")
 
@@ -118,7 +119,15 @@ def load_s0_init_tensors(
     if not path.is_file():
         raise FileNotFoundError(f"Missing --init-s0 checkpoint: {path}")
     raw_map, meta = load_safetensors_with_meta(path)
-    kind = meta.get("adapter_kind", "s0")
+    kind = meta.get("adapter_kind")
+    if kind not in ("s0", "bundle"):
+        raise ValueError(f"--init-s0 requires s0, found {kind!r} in {path}")
+    family = "nemotron_h_mamba2" if expected_keys[0].startswith("m") else "dory2"
+    if meta.get("family", family) != family:
+        raise ValueError(f"--init-s0 model family mismatch for {path}")
+    found = {k.removeprefix("s0.") for k in raw_map if k.startswith("s0.") or kind == "s0"}
+    if found != set(expected_keys):
+        raise ValueError(f"--init-s0 missing or unexpected site keys in {path}")
     out: dict[str, torch.Tensor] = {}
     for key in expected_keys:
         raw_key = f"s0.{key}" if (kind == "bundle" or f"s0.{key}" in raw_map) else key
@@ -185,32 +194,23 @@ def _encode_example(
 ) -> tuple[list[int], list[int]]:
     prompt_str = render_dory_chat(messages, tools=tools, enable_thinking=False, add_generation_prompt=True)
     target_str = target_completion.strip() + "<|im_end|>\n"
-    prompt_ids = list(tokenizer.encode(prompt_str))
-    target_ids = list(tokenizer.encode(target_str))
+    prompt_ids = encode_text(tokenizer, prompt_str)
+    target_ids = encode_text(tokenizer, target_str)
     if not prompt_ids:
         raise ValueError("Rendered prompt encoded to 0 tokens")
     if not target_ids:
         raise ValueError("Rendered target_completion encoded to 0 tokens")
     if max_seq_len > 0 and len(prompt_ids) + len(target_ids) > max_seq_len:
-        if tools:
-            raise ValueError("Tool example exceeds rendered token budget")
-        # Preserve the full prompt when possible and trim tail target tokens;
-        # if prompt itself is huge, keep at least 32 target tokens.
-        keep_target = max(32, max_seq_len - len(prompt_ids))
-        if len(prompt_ids) + keep_target > max_seq_len:
-            prompt_ids = prompt_ids[-(max_seq_len - keep_target) :]
-        target_ids = target_ids[:keep_target]
+        raise ValueError("Example exceeds rendered token budget. Increase max_seq_len or re-export.")
     return prompt_ids, target_ids
 
 
 def _precompute_teacher_topk(
     model: DoryTorchModel,
-    tokenizer: Any,
-    records: list[dict[str, Any]],
+    examples: list[Example],
     *,
     passes: int,
     top_k: int,
-    max_seq_len: int,
     chunk_size: int = 512,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Precompute frozen teacher top-k raw logits for every target token in CPU RAM.
@@ -225,22 +225,7 @@ def _precompute_teacher_topk(
 
     with torch.inference_mode():
         model.set_loops(passes)
-        for rec in records:
-            prompt_str = render_dory_chat(
-                rec["teacher_messages"], tools=rec.get("tools"), enable_thinking=False, add_generation_prompt=True
-            )
-            target_str = str(rec["target_completion"]).strip() + "<|im_end|>\n"
-            t_prompt = list(tokenizer.encode(prompt_str))
-            t_target = list(tokenizer.encode(target_str))
-            # Match student target length truncation if student would truncate target.
-            _, s_target = _encode_example(
-                tokenizer,
-                rec["student_messages"],
-                str(rec["target_completion"]),
-                max_seq_len=max_seq_len, tools=rec.get("tools"),
-            )
-            t_target = t_target[: len(s_target)]
-
+        for t_prompt, t_target in examples:
             cache = model.make_cache()
             logits = None
             for i in range(0, len(t_prompt), chunk_size):
@@ -277,6 +262,10 @@ def capture_s0_snapshot(
     """Zero-gradient `S0_snapshot` baseline: run `SKILL.md` once and save final GDP states."""
     if snapshot_loop not in ("last", "mean", "first"):
         raise ValueError(f"Unsupported snapshot_loop: {snapshot_loop!r}")
+    from .catalog import check_records_eval_overlap
+
+    if check_records_eval_overlap([("snapshot", skill_text)]):
+        raise ValueError("Snapshot guide overlaps held-out material")
     tracker = RunTelemetryTracker.start()
     prompt = render_dory_chat(
         [
@@ -327,6 +316,7 @@ def capture_s0_snapshot(
         out_path,
         tensors,
         metadata={
+            "family": "dory2",
             "adapter_kind": "s0",
             "arm": "s0_snapshot",
             "passes": str(passes),
@@ -362,6 +352,10 @@ def train_dory_adapter(
     cfg: DoryTrainConfig,
 ) -> dict[str, Any]:
     """Train one Wave 1 Dory 2.0 adapter arm and write `.safetensors` + `.meta.json`."""
+    if cfg.grad_accum < 1:
+        raise ValueError("grad_accum must be positive")
+    if cfg.init_s0_path is not None and "s0" not in cfg.arm.split("+"):
+        raise ValueError("--init-s0 requires an arm with trainable s0")
     if cfg.arm not in VALID_ARMS:
         raise ValueError(f"Unsupported arm {cfg.arm!r}; expected one of {VALID_ARMS}")
     if cfg.arm == "s0_snapshot":
@@ -424,38 +418,15 @@ def train_dory_adapter(
     teacher_cache_hit = False
     if cfg.loss == "kl":
         t0 = time.perf_counter()
-        cache_key = {
-            "family": "dory2",
-            "distill_sha256": distill_sha256,
-            "num_records": len(records),
-            "passes": int(cfg.passes),
-            "top_k": int(min(cfg.top_k, model.cfg.vocab_size)),
-            "max_seq_len": int(cfg.max_seq_len),
-            "vocab_size": int(model.cfg.vocab_size),
-        }
-        if cfg.teacher_cache_path is not None and cfg.teacher_cache_path.is_file():
-            payload = torch.load(cfg.teacher_cache_path, map_location="cpu", weights_only=True)
-            if payload.get("meta") != cache_key:
-                raise ValueError(
-                    f"Teacher cache metadata mismatch at {cfg.teacher_cache_path}: "
-                    f"got {payload.get('meta')}, expected {cache_key}"
-                )
-            teacher_topk = list(payload["topk"])
-            teacher_cache_hit = True
-        else:
-            teacher_topk = _precompute_teacher_topk(
-                model,
-                tokenizer,
-                records,
-                passes=cfg.passes,
-                top_k=cfg.top_k,
-                max_seq_len=cfg.max_seq_len,
-            )
-            if cfg.teacher_cache_path is not None:
-                cfg.teacher_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_cache = cfg.teacher_cache_path.with_suffix(cfg.teacher_cache_path.suffix + ".tmp")
-                torch.save({"meta": cache_key, "topk": teacher_topk}, tmp_cache)
-                tmp_cache.replace(cfg.teacher_cache_path)
+        teacher_examples = [
+            _encode_example(tokenizer, rec["teacher_messages"], str(rec["target_completion"]),
+                            max_seq_len=0, tools=rec.get("tools")) for rec in records
+        ]
+        teacher_topk, teacher_cache_hit = teacher_targets(
+            model=model, tokenizer=tokenizer, cfg=cfg, family="dory2", pack_sha256=distill_sha256,
+            teacher=teacher_examples, student=student_examples,
+            compute=lambda: _precompute_teacher_topk(model, teacher_examples, passes=cfg.passes, top_k=cfg.top_k),
+        )
         teacher_precompute_s = round(time.perf_counter() - t0, 3)
 
     # Allocate trainable parameters strictly for the requested arm.
@@ -585,10 +556,8 @@ def train_dory_adapter(
                 ep_ce_sum += float(ce_loss.detach().item())
 
             is_last = idx_in_epoch == len(perm) - 1
-            denom = cfg.grad_accum if (not is_last or (idx_in_epoch + 1) % cfg.grad_accum == 0) else (
-                (idx_in_epoch + 1) % cfg.grad_accum
-            )
-            (loss / float(max(1, denom))).backward()
+            denom = window_size(idx_in_epoch, len(perm), cfg.grad_accum)
+            (loss / denom).backward()
             ep_loss_sum += float(loss.detach().item())
             ep_tokens += t_len
             accum_count += 1
@@ -645,6 +614,7 @@ def train_dory_adapter(
                 tensors_out[f"lora.{mod_key}.lora_B"] = b
 
     st_meta = {
+        "family": "dory2",
         "adapter_kind": adapter_kind,
         "arm": cfg.arm,
         "loss": cfg.loss,

@@ -35,6 +35,13 @@ def _extract_state_tensors(path: Path, component: str = "auto") -> tuple[dict[st
 
     has_s0 = any(k.startswith("s0.") and len(shape) == 3 for k, (shape, _) in raw_map.items())
     has_off = any(k.startswith("s_offset.") and len(shape) == 3 for k, (shape, _) in raw_map.items())
+    if component not in ("auto", "s0", "s_offset"):
+        raise ValueError(f"Unknown state component {component!r}")
+    if component != "auto":
+        present = has_s0 if component == "s0" else has_off
+        standalone = kind == component and not (has_s0 or has_off)
+        if not (present or standalone):
+            raise ValueError(f"No {component} component in {path} (adapter_kind={kind!r})")
     resolved = component
     if component == "auto":
         if has_s0:

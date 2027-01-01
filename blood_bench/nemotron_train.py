@@ -53,8 +53,10 @@ from .nemotron_hooks import (
     discover_mamba2_sites,
     iter_nemotron_lora_targets,
 )
+from .nemotron_state import forward_logits as _forward_logits
 from .telemetry import RunTelemetryTracker
-from .supervision import supervised_turns
+from .supervision import encode_text, supervised_turns
+from .training_checks import Example, teacher_targets, window_size
 
 
 @dataclass(frozen=True)
@@ -149,49 +151,22 @@ def _encode_messages_and_target(
         prompt_str = render_dory_chat(msgs, tools=rec.get("tools"), enable_thinking=False, add_generation_prompt=True)
         target_str = target_text + "<|im_end|>\n"
 
-    prompt_ids = list(tokenizer.encode(prompt_str))
-    target_ids = list(tokenizer.encode(target_str))
+    prompt_ids = encode_text(tokenizer, prompt_str)
+    target_ids = encode_text(tokenizer, target_str)
     if not prompt_ids:
         raise ValueError("Prompt encoded to 0 tokens")
     if not target_ids:
         raise ValueError("Target encoded to 0 tokens")
     if max_seq_len > 0 and len(prompt_ids) + len(target_ids) > max_seq_len:
-        if rec.get("tools"):
-            raise ValueError("Tool example exceeds rendered token budget")
-        keep_target = max(32, max_seq_len - len(prompt_ids))
-        if len(prompt_ids) + keep_target > max_seq_len:
-            prompt_ids = prompt_ids[-(max_seq_len - keep_target) :]
-        target_ids = target_ids[:keep_target]
+        raise ValueError("Example exceeds rendered token budget. Increase max_seq_len or re-export.")
     return prompt_ids, target_ids
-
-
-def _forward_logits(
-    model: nn.Module,
-    input_ids: torch.Tensor,
-    *,
-    s0: dict[str, torch.Tensor] | None = None,
-    s_offset: dict[str, torch.Tensor] | None = None,
-    cache: Any | None = None,
-) -> torch.Tensor:
-    if isinstance(model, TinyNemotronMamba2Model):
-        return model(input_ids, cache=cache, s0=s0, s_offset=s_offset)
-    # Live Hugging Face NemotronHForCausalLM path: forward returns CausalLMOutputWithPast.
-    kwargs: dict[str, Any] = {}
-    if cache is not None:
-        kwargs["cache_params"] = cache
-        kwargs["use_cache"] = True
-    out = model(input_ids=input_ids, **kwargs)
-    return out.logits if hasattr(out, "logits") else out
 
 
 def _precompute_nemotron_teacher_topk(
     model: nn.Module,
-    tokenizer: Any,
-    records: list[dict[str, Any]],
+    examples: list[Example],
     *,
-    student_mode: str,
     top_k: int,
-    max_seq_len: int,
     chunk_size: int = 512,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Precompute frozen teacher top-k raw logits for every target token into CPU RAM."""
@@ -199,15 +174,7 @@ def _precompute_nemotron_teacher_topk(
     cached: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     with torch.inference_mode():
-        for rec in records:
-            t_prompt, t_target = _encode_messages_and_target(
-                tokenizer, rec, student_mode=student_mode, max_seq_len=0, for_teacher=True
-            )
-            _, s_target = _encode_messages_and_target(
-                tokenizer, rec, student_mode=student_mode, max_seq_len=max_seq_len, for_teacher=False
-            )
-            t_target = t_target[: len(s_target)]
-
+        for t_prompt, t_target in examples:
             if isinstance(model, TinyNemotronMamba2Model):
                 cache = model.make_cache()
                 logits = None
@@ -246,6 +213,10 @@ def capture_nemotron_s0_snapshot(
     chunk_size: int = 512,
 ) -> dict[str, Any]:
     """Zero-gradient `S0_snapshot` baseline: run `SKILL.md` once and save final Mamba-2 SSM states."""
+    from .catalog import check_records_eval_overlap
+
+    if check_records_eval_overlap([("snapshot", skill_text)]):
+        raise ValueError("Snapshot guide overlaps held-out material")
     tracker = RunTelemetryTracker.start()
     sites = discover_mamba2_sites(model)
     if not sites:
@@ -285,12 +256,17 @@ def capture_nemotron_s0_snapshot(
         else:
             ids = torch.tensor([tokens], dtype=torch.long, device=device)
             out = model(input_ids=ids, use_cache=True)
-            cp = getattr(out, "cache_params", None) or getattr(out, "past_key_values", None)
-            ssm_states = getattr(cp, "ssm_states", None)
-            if ssm_states is None:
-                raise RuntimeError("HF NemotronH forward did not expose cache_params.ssm_states")
+            cp = next((getattr(out, k) for k in ("cache", "cache_params", "past_key_values")
+                       if getattr(out, k, None) is not None), None)
             for s in sites:
-                st = ssm_states[s.layer_idx]
+                if callable(getattr(cp, "get_recurrent_state", None)):
+                    st = cp.get_recurrent_state(s.layer_idx)
+                elif hasattr(cp, "ssm_states"):
+                    st = cp.ssm_states[s.layer_idx]
+                else:
+                    raise NotImplementedError("HF NemotronH did not expose recurrent states")
+                if st is None or tuple(st.shape[1:]) != s.shape:
+                    raise ValueError(f"Invalid snapshot at {s.key}")
                 tensors[s.key] = st[0].detach().cpu().float()
 
     total_params = sum(t.numel() for t in tensors.values())
@@ -332,6 +308,10 @@ def train_nemotron_adapter(
     cfg: NemotronTrainConfig,
 ) -> dict[str, Any]:
     """Train one Wave 2 Nemotron 3 Nano adapter arm and write `.safetensors` + `.meta.json`."""
+    if cfg.grad_accum < 1:
+        raise ValueError("grad_accum must be positive")
+    if cfg.init_s0_path is not None and "s0" not in cfg.arm.split("+"):
+        raise ValueError("--init-s0 requires an arm with trainable s0")
     if cfg.arm not in VALID_ARMS:
         raise ValueError(f"Unsupported arm {cfg.arm!r}; expected one of {VALID_ARMS}")
     if cfg.arm == "s0_snapshot":
@@ -377,37 +357,15 @@ def train_nemotron_adapter(
     teacher_cache_hit = False
     if cfg.loss == "kl":
         t0 = time.perf_counter()
-        cache_key = {
-            "family": "nemotron_h_mamba2",
-            "distill_sha256": distill_sha256,
-            "num_records": len(records),
-            "student_mode": cfg.student_mode,
-            "top_k": int(cfg.top_k),
-            "max_seq_len": int(cfg.max_seq_len),
-        }
-        if cfg.teacher_cache_path is not None and cfg.teacher_cache_path.is_file():
-            payload = torch.load(cfg.teacher_cache_path, map_location="cpu", weights_only=True)
-            if payload.get("meta") != cache_key:
-                raise ValueError(
-                    f"Teacher cache metadata mismatch at {cfg.teacher_cache_path}: "
-                    f"got {payload.get('meta')}, expected {cache_key}"
-                )
-            teacher_topk = list(payload["topk"])
-            teacher_cache_hit = True
-        else:
-            teacher_topk = _precompute_nemotron_teacher_topk(
-                model,
-                tokenizer,
-                records,
-                student_mode=cfg.student_mode,
-                top_k=cfg.top_k,
-                max_seq_len=cfg.max_seq_len,
-            )
-            if cfg.teacher_cache_path is not None:
-                cfg.teacher_cache_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_cache = cfg.teacher_cache_path.with_suffix(cfg.teacher_cache_path.suffix + ".tmp")
-                torch.save({"meta": cache_key, "topk": teacher_topk}, tmp_cache)
-                tmp_cache.replace(cfg.teacher_cache_path)
+        teacher_examples = [
+            _encode_messages_and_target(tokenizer, rec, student_mode=cfg.student_mode,
+                                        max_seq_len=0, for_teacher=True) for rec in records
+        ]
+        teacher_topk, teacher_cache_hit = teacher_targets(
+            model=model, tokenizer=tokenizer, cfg=cfg, family="nemotron_h_mamba2", pack_sha256=distill_sha256,
+            teacher=teacher_examples, student=student_examples,
+            compute=lambda: _precompute_nemotron_teacher_topk(model, teacher_examples, top_k=cfg.top_k),
+        )
         teacher_precompute_s = round(time.perf_counter() - t0, 3)
 
     parts = cfg.arm.split("+")
@@ -416,6 +374,8 @@ def train_nemotron_adapter(
     want_d = "d" in parts
 
     sites = discover_mamba2_sites(model)
+    if (want_s0 or want_o) and not sites:
+        raise ValueError("No supported Mamba-2 sites for state training")
     state_adapter: NemotronStateAdapter | None = None
     init_s0_sha256: str | None = None
     if want_s0 or want_o:
@@ -522,15 +482,18 @@ def train_nemotron_adapter(
                     ep_ce_sum += float(ce_loss.detach().item())
 
                 is_last = idx_in_epoch == len(perm) - 1
-                denom = cfg.grad_accum if (not is_last or (idx_in_epoch + 1) % cfg.grad_accum == 0) else (
-                    (idx_in_epoch + 1) % cfg.grad_accum
-                )
-                (loss / float(max(1, denom))).backward()
+                denom = window_size(idx_in_epoch, len(perm), cfg.grad_accum)
+                (loss / denom).backward()
                 ep_loss_sum += float(loss.detach().item())
                 ep_tokens += t_len
                 accum_count += 1
 
                 if accum_count >= cfg.grad_accum or is_last:
+                    if global_step == 0 and state_adapter is not None:
+                        for key, param in state_adapter.named_parameters():
+                            if (param.grad is None or not torch.isfinite(param.grad).all()
+                                    or not torch.count_nonzero(param.grad)):
+                                raise ValueError(f"Missing, zero or invalid first state gradient at {key}")
                     if cfg.max_grad_norm > 0.0:
                         torch.nn.utils.clip_grad_norm_(all_params, cfg.max_grad_norm)
                     optimizer.step()
@@ -668,10 +631,10 @@ def load_and_train_nemotron(
     dev = torch.device(resolved)
     dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
 
-    tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=False)
     model = AutoModelForCausalLM.from_pretrained(
         str(model_dir),
         torch_dtype=dtype,
-        trust_remote_code=True,
+        trust_remote_code=False,
     ).to(dev)
     return train_nemotron_adapter(model, tokenizer, cfg)
