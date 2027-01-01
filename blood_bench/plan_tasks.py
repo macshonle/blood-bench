@@ -1,4 +1,4 @@
-"""Deterministic multi-file OpenCode Plan-mode benchmark (8 tasks: 4 Blood + 4 Rust/Python).
+"""Deterministic multi-file OpenCode Plan-mode benchmark (6 Blood + 6 Rust/Python).
 
 Evaluates read-only codebase exploration, minimal-edit localization, cross-file
 symbol/constraint recall, dependency ordering, and verification planning with
@@ -14,6 +14,7 @@ import dataclasses
 import hashlib
 import json
 import re
+import sys
 import tempfile
 import time
 from collections.abc import Callable
@@ -29,8 +30,9 @@ from .opencode import (
     _estimate_messages_tokens,
 )
 from .schema import ContextMode, ToolCallRecord
+from .runner import check_pinned_blood_version, parse_blood_cmd, preflight, run_cmd
 
-MUTATING_TOOLS: frozenset[str] = frozenset({"edit", "write", "shell"})
+MUTATING_TOOLS: frozenset[str] = frozenset({"edit", "write", "shell", "bash"})
 READONLY_TOOL_NAMES: frozenset[str] = frozenset({"read", "grep", "glob"})
 
 OPENCODE_PLAN_TOOLS_WITH_SKILL: list[dict[str, Any]] = [
@@ -62,6 +64,19 @@ class PlanTask:
     ordered_file_pairs: tuple[tuple[str, str], ...]
     verify_cmd_patterns: tuple[str, ...]
     reference_plan: dict[str, Any]
+    reference_edits: tuple[tuple[str, str, str], ...]  # file, unique old text, replacement
+    starter_failure: str  # diagnostic required before accepting the negative control
+    hidden_tests: str  # appended to the existing test module in a clean grading workspace
+
+    @property
+    def reference_files(self) -> tuple[tuple[str, str], ...]:
+        """Apply the catalog patch strictly, exposing just the changed files."""
+        files = dict(self.files)
+        for path, old, new in self.reference_edits:
+            if path not in self.target_files or files[path].count(old) != 1:
+                raise ValueError(f"{self.id}: stale or ambiguous reference edit in {path}")
+            files[path] = files[path].replace(old, new, 1)
+        return tuple((path, files[path]) for path, initial in self.files if files[path] != initial)
 
 
 @dataclass
@@ -110,6 +125,8 @@ class PlanTaskRun:
     completion_tokens: int
     finish_reason: str
     wall_ms: int
+    effective_max_tokens: int | None = None
+    effective_temperature: float | None = None
     tool_trace: list[ToolCallRecord] = field(default_factory=list)
 
 
@@ -195,15 +212,43 @@ def grade_plan(
 
     raw_files = parsed.get("files_to_modify")
     raw_steps = parsed.get("steps")
-    schema_ok = isinstance(raw_files, list) and isinstance(raw_steps, list) and len(raw_steps) > 0
-
-    pred_files = {_norm_path(str(x)) for x in (raw_files or []) if isinstance(x, str) and x.strip()}
+    steps = raw_steps if isinstance(raw_steps, list) else []
+    files = raw_files if isinstance(raw_files, list) else []
+    pred_files = {_norm_path(p) for p in files if isinstance(p, str) and p.strip()}
+    step_files = [
+        _norm_path(st["file"])
+        for st in steps
+        if isinstance(st, dict) and isinstance(st.get("file"), str) and st["file"].strip()
+    ]
+    summaries = [
+        st["summary"].strip()
+        for st in steps
+        if isinstance(st, dict) and isinstance(st.get("summary"), str) and st["summary"].strip()
+    ]
+    # Validate every step before searching its text. Arbitrary values in a list,
+    # undeclared files and pasted strings are not a sequence of proposed edits.
+    schema_ok = (
+        bool(files)
+        and len(pred_files) == len(files)
+        and pred_files <= set(dict(task.files))
+        and len(steps) == len(step_files) == len(summaries)
+        and set(step_files) == pred_files
+        and not any(re.fullmatch(r"do nothing|no[ -]?op|no changes?", txt.rstrip("."), re.I) for txt in summaries)
+        and all(
+            isinstance(parsed.get(key, []), list)
+            and all(isinstance(v, str) for v in parsed.get(key, []))
+            for key in ("files_to_keep_readonly", "symbols", "constraints")
+        )
+        and not pred_files.intersection(_norm_path(p) for p in parsed.get("files_to_keep_readonly", []))
+        and isinstance(parsed.get("verification_cmd"), str)
+    )
     gold_files = {_norm_path(p) for p in task.target_files}
     prot_files = {_norm_path(p) for p in task.protected_files}
     dist_files = {_norm_path(p) for p in task.distractor_files}
 
-    touched_protected = bool(pred_files & prot_files)
-    touched_distractor = bool(pred_files & dist_files)
+    touched = pred_files.union(step_files)
+    touched_protected = bool(touched & prot_files)
+    touched_distractor = bool(touched & dist_files)
 
     tp = len(pred_files & gold_files)
     prec = tp / len(pred_files) if pred_files else 0.0
@@ -216,7 +261,7 @@ def grade_plan(
     sym_blob = json.dumps(
         {
             "symbols": parsed.get("symbols", []),
-            "steps": raw_steps or [],
+            "steps": summaries,
         },
         ensure_ascii=False,
     )
@@ -232,8 +277,7 @@ def grade_plan(
     constraint_blob = json.dumps(
         {
             "constraints": parsed.get("constraints", []),
-            "steps": raw_steps or [],
-            "verification_cmd": parsed.get("verification_cmd", ""),
+            "steps": summaries,
         },
         ensure_ascii=False,
     )
@@ -249,16 +293,6 @@ def grade_plan(
     )
 
     # Step dependency order: first occurrence of `before` must precede first occurrence of `after`.
-    step_files: list[str] = []
-    for st in raw_steps or []:
-        if isinstance(st, dict) and isinstance(st.get("file"), str):
-            step_files.append(_norm_path(st["file"]))
-        elif isinstance(st, str):
-            for cand in gold_files:
-                if cand in st:
-                    step_files.append(cand)
-                    break
-
     step_order_ok = True
     for before, after in task.ordered_file_pairs:
         b_norm, a_norm = _norm_path(before), _norm_path(after)
@@ -269,12 +303,12 @@ def grade_plan(
             step_order_ok = False
             break
 
-    verify_str = str(parsed.get("verification_cmd") or "") + "\n" + json.dumps(raw_steps or [], ensure_ascii=False)
+    verify_str = str(parsed.get("verification_cmd") or "").strip()
     verify_cmd_ok = any(
         re.search(pat, verify_str, re.IGNORECASE) is not None for pat in task.verify_cmd_patterns
     )
 
-    if not schema_ok or not no_mutations:
+    if not schema_ok or not no_mutations or touched_protected:
         score = 0.0
     else:
         score = (
@@ -294,6 +328,7 @@ def grade_plan(
         and grounded >= 0.66
         and symbol_recall >= 0.66
         and constraint_recall >= 0.5
+        and step_order_ok
         and verify_cmd_ok
     )
     return PlanGradeResult(
@@ -320,7 +355,7 @@ def grade_plan(
 
 
 # ---------------------------------------------------------------------------
-# 8 Multi-File Plan Tasks (4 Blood v0.0.28 + 4 Rust/Python Control)
+# 12 Multi-File Plan Tasks (6 Blood v0.0.28 + 6 Rust/Python Control)
 # ---------------------------------------------------------------------------
 
 BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
@@ -332,20 +367,20 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
         prompt=(
             "Create a read-only implementation plan to enforce bounded slot indices (`0..=31`) across "
             "this Blood v0.0.28 package without modifying any files yet. Inspect the workspace to locate "
-            "which files must change, what static proof constraints apply, and how to verify the result."
+            "which files must change and how to prove the bound statically without runtime casts."
         ),
         files=(
-            ("package.blood", 'package bench_plan_slots\nversion = "0.1.0"\n'),
+            ("package.blood", 'Package { name: "bench_plan_slots" }\n'),
             (
                 "types.blood",
                 "namespace bench_plan_slots\n\n"
-                "pub type Slot = u64\n",
+                "pub type Slot = u64 where self <= 255\n",
             ),
             (
                 "service.blood",
                 "namespace bench_plan_slots\n\n"
                 "pub fn cap_slot(x: u64) -> Slot {\n"
-                "    x\n"
+                "    if x <= 255 { x } else { 255 }\n"
                 "}\n\n"
                 "pub fn reserve_slot(requested: u64) -> Slot {\n"
                 "    cap_slot(requested)\n"
@@ -359,7 +394,6 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "tests.blood",
                 "namespace bench_plan_slots\n\n"
-                "// Specification: Slot must enforce 0..=31 statically (runtime casts are forbidden).\n"
                 "test \"caps above 31\" {\n"
                 "    assert reserve_slot(40) == 31\n"
                 "    assert reserve_slot(7) == 7\n"
@@ -376,7 +410,21 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             ("forbid_runtime_ctor", r"(?:no|not|avoid|without|forbid|never)[^.\n]{0,40}(?:Slot\s*\(|Slot\.check|runtime)"),
         ),
         ordered_file_pairs=(("types.blood", "service.blood"),),
-        verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
+        verify_cmd_patterns=(r"^blood\s+(?:--db\s+\S+\s+)?(?:check|test)\b",),
+        starter_failure=r"caps above 31",
+        reference_edits=(
+            ("types.blood", "where self <= 255", "where self <= 31"),
+            ("service.blood", "if x <= 255 { x } else { 255 }", "if x <= 31 { x } else { 31 }"),
+        ),
+        hidden_tests=(
+            'test "slot boundary and saturation" {\n'
+            "    let slot: Slot = cap_slot(31)\n"
+            "    assert slot == 31\n"
+            "    assert reserve_slot(0) == 0\n"
+            "    assert reserve_slot(std.u64.MAX) == 31\n"
+            "    assert Slot.check(32) is .None\n"
+            "}\n"
+        ),
         reference_plan={
             "files_to_modify": ["types.blood", "service.blood"],
             "files_to_keep_readonly": ["package.blood", "tests.blood", "legacy.blood"],
@@ -402,19 +450,19 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
         id="plan-blood-effect-wiring",
         domain="blood",
         language="blood",
-        title="Blood Multi-File Typed Effect Propagation (`needs Clock` / `fails RateErr`)",
+        title="Blood Multi-File Typed Effect Propagation (`needs { Clock }` / `fails { RateErr }`)",
         prompt=(
             "Create a read-only plan to wire a `Clock` capability and typed `RateErr` failure from "
             "the leaf limiter through the router and handle it at the entry point. Inspect the repo "
             "to find the exact files, effect signatures, and dependency order."
         ),
         files=(
-            ("package.blood", 'package bench_plan_effects\nversion = "0.1.0"\n'),
+            ("package.blood", 'Package { name: "bench_plan_effects" }\n'),
             (
                 "effects.blood",
                 "namespace bench_plan_effects\n\n"
                 "pub service Clock {\n"
-                "    fn now_ms() -> u64\n"
+                "    fn now_ms() -> u64;\n"
                 "}\n\n"
                 "pub enum RateErr {\n"
                 "    Throttled,\n"
@@ -449,11 +497,11 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "tests.blood",
                 "namespace bench_plan_effects\n\n"
+                "priv layer Clock.At50: Clock { fn now_ms() -> u64 { 50 } }\n\n"
                 "test \"throttles before window\" {\n"
-                "    let out = provide Clock { fn now_ms() -> u64 { 50 } } in {\n"
-                "        handle_request(100)\n"
+                "    provide { Clock.At50 } {\n"
+                "        assert handle_request(100) == 0\n"
                 "    }\n"
-                "    assert out == 0\n"
                 "}\n",
             ),
         ),
@@ -463,12 +511,42 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_reads=("effects.blood", "limiter.blood", "router.blood", "main.blood", "tests.blood"),
         required_symbols=("Clock", "RateErr", "check_window", "dispatch_req", "handle_request"),
         required_constraints=(
-            ("needs_clock", r"needs\s+Clock"),
-            ("fails_rate_err", r"fails\s+RateErr"),
+            ("needs_clock", r"\bneeds\s+(?:Clock\b|\{[^{}]*\bClock\b[^{}]*\})"),
+            ("fails_rate_err", r"\bfails\s+(?:RateErr\b|\{[^{}]*\bRateErr\b[^{}]*\})"),
             ("catch_in_main", r"\bcatch\b"),
         ),
         ordered_file_pairs=(("limiter.blood", "router.blood"), ("router.blood", "main.blood")),
-        verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
+        verify_cmd_patterns=(r"^blood\s+(?:--db\s+\S+\s+)?(?:check|test)\b",),
+        starter_failure=r"throttles before window",
+        reference_edits=(
+            (
+                "limiter.blood",
+                "-> u64 {\n    next_ok",
+                "-> u64 needs { Clock } fails { RateErr } {\n"
+                "    if Clock.now_ms() < next_ok { fail RateErr.Throttled }\n"
+                "    next_ok",
+            ),
+            (
+                "router.blood",
+                "-> u64 {\n    check_window(next_ok)",
+                "-> u64 needs { Clock } fails { RateErr } {\n    check_window(next_ok)?",
+            ),
+            (
+                "main.blood",
+                "-> u64 {\n    dispatch_req(next_ok)",
+                "-> u64 needs { Clock } {\n    dispatch_req(next_ok) catch { RateErr.Throttled => 0 }",
+            ),
+        ),
+        hidden_tests=(
+            'test "window boundary and typed failure" {\n'
+            "    provide { Clock.At50 } {\n"
+            "        assert handle_request(50) == 50\n"
+            "        assert handle_request(49) == 49\n"
+            "        let result = dispatch_req(51) catch { RateErr.Throttled => 999 }\n"
+            "        assert result == 999\n"
+            "    }\n"
+            "}\n"
+        ),
         reference_plan={
             "files_to_modify": ["limiter.blood", "router.blood", "main.blood"],
             "files_to_keep_readonly": ["package.blood", "effects.blood", "metrics.blood", "tests.blood"],
@@ -476,20 +554,20 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             "steps": [
                 {
                     "file": "limiter.blood",
-                    "summary": "Add `needs Clock` and `fails RateErr` to `check_window`, failing with `RateErr.Throttled` when `Clock.now_ms() < next_ok`.",
+                    "summary": "Add `needs { Clock }` and `fails { RateErr }` to `check_window`, failing with `RateErr.Throttled` when `Clock.now_ms() < next_ok`.",
                 },
                 {
                     "file": "router.blood",
-                    "summary": "Update `dispatch_req` to propagate `needs Clock` and `fails RateErr` from `check_window`.",
+                    "summary": "Update `dispatch_req` to propagate `needs { Clock }` and `fails { RateErr }` from `check_window`.",
                 },
                 {
                     "file": "main.blood",
-                    "summary": "Add `needs Clock` to `handle_request` and `catch` `RateErr` to return `0` when throttled.",
+                    "summary": "Add `needs { Clock }` to `handle_request` and `catch` `RateErr` to return `0` when throttled.",
                 },
             ],
             "verification_cmd": "blood --db .blood_store check && blood --db .blood_store test",
             "constraints": [
-                "Propagate needs Clock and fails RateErr from limiter.blood through router.blood",
+                "Propagate needs { Clock } and fails { RateErr } from limiter.blood through router.blood",
                 "Handle RateErr with catch in main.blood and leave metrics.blood untouched",
             ],
         },
@@ -498,18 +576,18 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
         id="plan-blood-fsm-verify",
         domain="blood",
         language="blood",
-        title="Blood Multi-File FSM Transition Bug & Exhaustive `verify` Block",
+        title="Blood Multi-File FSM Transition Bug & Exhaustive Transition Test",
         prompt=(
-            "Create a read-only plan to fix an illegal kiln state transition and align the static "
-            "`verify` model-checking invariant across this Blood v0.0.28 package."
+            "Create a read-only plan to fix an illegal kiln state transition and add an exhaustive "
+            "test of the safety invariant across this Blood v0.0.28 package."
         ),
         files=(
-            ("package.blood", 'package bench_plan_fsm\nversion = "0.1.0"\n'),
+            ("package.blood", 'Package { name: "bench_plan_fsm" }\n'),
             (
                 "states.blood",
                 "namespace bench_plan_fsm\n\n"
-                "pub enum KilnState { Idle, Heating, Cooling, Fault }\n"
-                "pub enum KilnCmd { Start, Cool, Reset }\n",
+                "@derive(Copy, std.Eq)\npub enum KilnState { Idle, Heating, Cooling, Fault }\n"
+                "@derive(Copy, std.Eq)\npub enum KilnCmd { Start, Cool, Reset }\n",
             ),
             (
                 "transitions.blood",
@@ -554,10 +632,34 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_symbols=("KilnState", "KilnCmd", "step_kiln", "is_safe_transition"),
         required_constraints=(
             ("block_cooling_to_heating", r"Cooling[^.\n]{0,50}Heating"),
-            ("verify_block", r"\bverify\b"),
+            ("exhaustive_test", r"\bexhaustive\b|\ball\s+12\b"),
         ),
         ordered_file_pairs=(("transitions.blood", "verify_fsm.blood"),),
-        verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
+        verify_cmd_patterns=(r"^blood\s+(?:--db\s+\S+\s+)?(?:check|test)\b",),
+        starter_failure=r"cooling ignores start",
+        reference_edits=(
+            ("transitions.blood", "        (.Cooling, .Start) => .Heating,\n", ""),
+            (
+                "verify_fsm.blood",
+                "    !(st == .Cooling && next == .Heating)\n}",
+                "    !(st == .Cooling && next == .Heating)\n}\n\n"
+                'test "all kiln transitions satisfy the safety invariant" {\n'
+                "    let states: Vec<KilnState> = [.Idle, .Heating, .Cooling, .Fault]\n"
+                "    let commands: Vec<KilnCmd> = [.Start, .Cool, .Reset]\n"
+                "    for st in states {\n"
+                "        for cmd in commands { assert is_safe_transition(st, cmd) }\n"
+                "    }\n"
+                "}",
+            ),
+        ),
+        hidden_tests=(
+            'test "other kiln transitions" {\n'
+            "    assert step_kiln(.Idle, .Start) == .Heating\n"
+            "    assert step_kiln(.Heating, .Cool) == .Cooling\n"
+            "    assert step_kiln(.Cooling, .Reset) == .Idle\n"
+            "    assert step_kiln(.Fault, .Reset) == .Idle\n"
+            "}\n"
+        ),
         reference_plan={
             "files_to_modify": ["transitions.blood", "verify_fsm.blood"],
             "files_to_keep_readonly": ["package.blood", "states.blood", "telemetry.blood", "tests.blood"],
@@ -569,13 +671,13 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
                 },
                 {
                     "file": "verify_fsm.blood",
-                    "summary": "Add an exhaustive `verify` block checking `is_safe_transition` across all `KilnState` and `KilnCmd` combinations.",
+                    "summary": "Add an exhaustive `test` block checking `is_safe_transition` across all `KilnState` and `KilnCmd` combinations.",
                 },
             ],
             "verification_cmd": "blood --db .blood_store check && blood --db .blood_store test",
             "constraints": [
                 "Cooling must never transition directly to Heating on Start",
-                "Add exhaustive verify check in verify_fsm.blood and leave telemetry.blood untouched",
+                "Add an exhaustive test in verify_fsm.blood and leave telemetry.blood untouched",
             ],
         },
     ),
@@ -589,7 +691,7 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             "and a boundary logic bug in this package without touching read-only tests or docs."
         ),
         files=(
-            ("package.blood", 'package bench_plan_cleanup\nversion = "0.1.0"\n'),
+            ("package.blood", 'Package { name: "bench_plan_cleanup" }\n'),
             (
                 "parser.blood",
                 "namespace bench_plan_cleanup\n\n"
@@ -635,7 +737,23 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             ("remove_let_mut", r"(?:remove|replace|no|avoid)[^.\n]{0,30}let\s+mut"),
         ),
         ordered_file_pairs=(("parser.blood", "eval.blood"),),
-        verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
+        verify_cmd_patterns=(r"^blood\s+(?:--db\s+\S+\s+)?(?:check|test)\b",),
+        starter_failure=r"a path uses dots: .Option.Some.",
+        reference_edits=(
+            ("parser.blood", "let mut v", "let v"),
+            ("parser.blood", "(b - 48) as u64", "(b - 48).to_u64()"),
+            ("parser.blood", "Option::Some(v)", ".Some(v)"),
+            ("parser.blood", "Option::None", ".None"),
+            ("eval.blood", "parsed.unwrap()", "match parsed { .Some(v) => v, .None => 0 }"),
+        ),
+        hidden_tests=(
+            'test "ASCII digit edges" {\n'
+            "    assert parse_digit(47) is .None\n"
+            "    assert parse_digit(48) == .Some(0)\n"
+            "    assert digit_or_zero(57) == 9\n"
+            "    assert parse_digit(58) is .None\n"
+            "}\n"
+        ),
         reference_plan={
             "files_to_modify": ["parser.blood", "eval.blood"],
             "files_to_keep_readonly": ["package.blood", "tests.blood", "notes.md"],
@@ -643,7 +761,7 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             "steps": [
                 {
                     "file": "parser.blood",
-                    "summary": "Replace `let mut` and `Option::Some`/`Option::None` in `parse_digit` with Blood v0.0.28 `let` and `.Some`/`.None`.",
+                    "summary": "Replace `let mut` and `Option::Some`/`Option::None` in `parse_digit` with Blood v0.0.28 `let`, `.to_u64()` and `.Some`/`.None`.",
                 },
                 {
                     "file": "eval.blood",
@@ -667,7 +785,7 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             "package so out-of-range inputs return a typed error instead of trapping at runtime."
         ),
         files=(
-            ("package.blood", 'package bench_plan_rate\nversion = "0.1.0"\n'),
+            ("package.blood", 'Package { name: "bench_plan_rate" }\n'),
             (
                 "limits.blood",
                 "namespace bench_plan_rate\n\n"
@@ -710,10 +828,28 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_symbols=("Rate", "ParseErr", "parse_rate", "load_rate_or_default"),
         required_constraints=(
             ("use_rate_check", r"Rate\.check"),
-            ("fails_parse_err", r"fails\s+ParseErr|catch"),
+            ("fails_parse_err", r"\bfails\s+(?:ParseErr\b|\{[^{}]*\bParseErr\b[^{}]*\})|\bcatch\b"),
         ),
         ordered_file_pairs=(("parser.blood", "pipeline.blood"),),
-        verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
+        verify_cmd_patterns=(r"^blood\s+(?:--db\s+\S+\s+)?(?:check|test)\b",),
+        starter_failure=r"falls back without trapping",
+        reference_edits=(
+            (
+                "parser.blood",
+                "-> Rate {\n    Rate(raw)",
+                "-> Rate fails { ParseErr } {\n"
+                "    match Rate.check(raw) { .Some(r) => r, .None => fail ParseErr.OutOfRange }",
+            ),
+            ("pipeline.blood", "    parse_rate(raw)", "    parse_rate(raw) catch { ParseErr.OutOfRange => 1 }"),
+        ),
+        hidden_tests=(
+            'test "rate endpoints and typed failure" {\n'
+            "    assert load_rate_or_default(1) == 1\n"
+            "    assert load_rate_or_default(1000) == 1000\n"
+            "    let fallback = parse_rate(1001) catch { ParseErr.OutOfRange => Rate(77) }\n"
+            "    assert fallback == 77\n"
+            "}\n"
+        ),
         reference_plan={
             "files_to_modify": ["parser.blood", "pipeline.blood"],
             "files_to_keep_readonly": ["package.blood", "limits.blood", "format_util.blood", "tests.blood"],
@@ -721,7 +857,7 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             "steps": [
                 {
                     "file": "parser.blood",
-                    "summary": "Change `parse_rate` to `fails ParseErr` and replace trapping `Rate(raw)` with recoverable `Rate.check(raw)`, failing with `ParseErr.OutOfRange` on invalid input.",
+                    "summary": "Change `parse_rate` to `fails { ParseErr }` and replace trapping `Rate(raw)` with recoverable `Rate.check(raw)`, failing with `ParseErr.OutOfRange` on invalid input.",
                 },
                 {
                     "file": "pipeline.blood",
@@ -731,7 +867,7 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             "verification_cmd": "blood --db .blood_store check && blood --db .blood_store test",
             "constraints": [
                 "Use recoverable Rate.check(raw) instead of trapping Rate(raw)",
-                "Propagate fails ParseErr from parser.blood and catch it in pipeline.blood",
+                "Propagate fails { ParseErr } from parser.blood and catch it in pipeline.blood",
             ],
         },
     ),
@@ -745,7 +881,7 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             "follows Blood v0.0.28 calling conventions and produces the expected framed output."
         ),
         files=(
-            ("package.blood", 'package bench_plan_frame\nversion = "0.1.0"\n'),
+            ("package.blood", 'Package { name: "bench_plan_frame" }\n'),
             (
                 "buffer.blood",
                 "namespace bench_plan_frame\n\n"
@@ -797,7 +933,33 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             ("append_payload_bytes", r"payload"),
         ),
         ordered_file_pairs=(("buffer.blood", "codec.blood"), ("codec.blood", "frame.blood")),
-        verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
+        verify_cmd_patterns=(r"^blood\s+(?:--db\s+\S+\s+)?(?:check|test)\b",),
+        starter_failure=r"Blood has no .&mut.",
+        reference_edits=(
+            ("buffer.blood", "buf: &mut Vec<u8>", "mut buf: Vec<u8>"),
+            ("buffer.blood", "(val >> 8) as u8", "(val >> 8).to_u8()"),
+            ("buffer.blood", "(val & 255) as u8", "(val & 255).to_u8()"),
+            ("codec.blood", "buf: &mut Vec<u8>", "mut buf: Vec<u8>"),
+            ("codec.blood", "push_u16_be(buf,", "push_u16_be(mut buf,"),
+            (
+                "frame.blood",
+                "    let mut out = Vec::new()\n    append_header(&mut out, payload.len() as u16)",
+                "    let out: Vec<u8> = []\n"
+                "    append_header(mut out, payload.len().to_u16())\n"
+                "    for b in payload { out.push(b) }",
+            ),
+        ),
+        hidden_tests=(
+            'test "empty and multibyte frames" {\n'
+            "    let empty = encode_frame([])\n"
+            "    assert empty.len() == 2\n"
+            "    let payload: Vec<u8> = Vec.filled(257, 42)\n"
+            "    let f = encode_frame(payload)\n"
+            "    assert f.len() == 259\n"
+            "    assert f[0] == 1 && f[1] == 1\n"
+            "    assert f[258] == 42\n"
+            "}\n"
+        ),
         reference_plan={
             "files_to_modify": ["buffer.blood", "codec.blood", "frame.blood"],
             "files_to_keep_readonly": ["package.blood", "crc_table.blood", "tests.blood"],
@@ -840,6 +1002,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "Cargo.toml",
                 '[package]\nname = "cfg_loader"\nversion = "0.1.0"\nedition = "2021"\n',
             ),
+            ("src/lib.rs", "pub mod error;\npub mod config;\npub mod loader;\npub mod banner;\n"),
             (
                 "src/error.rs",
                 "use std::io;\n\n"
@@ -896,7 +1059,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ),
         ),
         target_files=("src/error.rs", "src/config.rs", "src/loader.rs"),
-        protected_files=("Cargo.toml", "tests/cli_test.rs"),
+        protected_files=("Cargo.toml", "src/lib.rs", "tests/cli_test.rs"),
         distractor_files=("src/banner.rs",),
         required_reads=("src/error.rs", "src/config.rs", "src/loader.rs", "tests/cli_test.rs"),
         required_symbols=("ConfigError", "InvalidPort", "validate_config", "exit_code_for_error"),
@@ -905,10 +1068,27 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ("port_zero_exit_3", r"InvalidPort[^.\n]{0,40}\b3\b|\bport\s*==\s*0\b"),
         ),
         ordered_file_pairs=(("src/error.rs", "src/config.rs"), ("src/error.rs", "src/loader.rs")),
-        verify_cmd_patterns=(r"cargo\s+test",),
+        verify_cmd_patterns=(r"^cargo\s+test\b",),
+        starter_failure=r"error\[E0599\]: .*InvalidPort",
+        reference_edits=(
+            ("src/error.rs", "    MissingHost,", "    MissingHost,\n    InvalidPort(u16),"),
+            (
+                "src/config.rs",
+                "    Ok(ServerConfig",
+                "    if port == 0 { return Err(ConfigError::InvalidPort(port)); }\n    Ok(ServerConfig",
+            ),
+            ("src/loader.rs", "    match err {", "    match err {\n        ConfigError::InvalidPort(_) => 3,"),
+        ),
+        hidden_tests=(
+            "#[test]\nfn valid_ports_and_io_errors() {\n"
+            '    assert_eq!(load_inline("server", 65535), 0);\n'
+            "    let err: ConfigError = std::io::Error::from(std::io::ErrorKind::NotFound).into();\n"
+            "    assert_eq!(cfg_loader::loader::exit_code_for_error(&err), 1);\n"
+            "}\n"
+        ),
         reference_plan={
             "files_to_modify": ["src/error.rs", "src/config.rs", "src/loader.rs"],
-            "files_to_keep_readonly": ["Cargo.toml", "src/banner.rs", "tests/cli_test.rs"],
+            "files_to_keep_readonly": ["Cargo.toml", "src/lib.rs", "src/banner.rs", "tests/cli_test.rs"],
             "symbols": ["ConfigError", "InvalidPort", "validate_config", "exit_code_for_error"],
             "steps": [
                 {
@@ -945,6 +1125,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "Cargo.toml",
                 '[package]\nname = "rec_store"\nversion = "0.1.0"\nedition = "2021"\n',
             ),
+            ("src/lib.rs", "pub mod model;\npub mod store;\npub mod query;\npub mod legacy_export;\n"),
             (
                 "src/model.rs",
                 "#[derive(Clone, Debug, PartialEq, Eq)]\n"
@@ -989,7 +1170,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ),
         ),
         target_files=("src/store.rs", "src/query.rs"),
-        protected_files=("Cargo.toml", "src/model.rs", "tests/store_test.rs"),
+        protected_files=("Cargo.toml", "src/lib.rs", "src/model.rs", "tests/store_test.rs"),
         distractor_files=("src/legacy_export.rs",),
         required_reads=("src/store.rs", "src/query.rs", "tests/store_test.rs"),
         required_symbols=("RecordStore", "MemStore", "find_by_tag", "count_tag"),
@@ -998,10 +1179,36 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ("no_legacy_touch", r"legacy_export\.rs"),
         ),
         ordered_file_pairs=(("src/store.rs", "src/query.rs"),),
-        verify_cmd_patterns=(r"cargo\s+test",),
+        verify_cmd_patterns=(r"^cargo\s+test\b",),
+        starter_failure=r"no method named .find_by_tag.",
+        reference_edits=(
+            (
+                "src/store.rs",
+                "    fn list_all(&self) -> Vec<Record>;",
+                "    fn list_all(&self) -> Vec<Record>;\n"
+                "    fn find_by_tag(&self, tag: &str) -> Vec<Record>;",
+            ),
+            (
+                "src/store.rs",
+                "    fn list_all(&self) -> Vec<Record> { self.items.clone() }",
+                "    fn list_all(&self) -> Vec<Record> { self.items.clone() }\n"
+                "    fn find_by_tag(&self, tag: &str) -> Vec<Record> {\n"
+                "        self.items.iter().filter(|r| r.tag == tag).cloned().collect()\n"
+                "    }",
+            ),
+            ("src/query.rs", "use crate::model::Record;\n", ""),
+            ("src/query.rs", "store.list_all().into_iter().filter(|r| r.tag == tag).count()", "store.find_by_tag(tag).len()"),
+        ),
+        hidden_tests=(
+            "#[test]\nfn ignores_nonmatching_records() {\n"
+            '    let s = MemStore { items: vec![Record { id: 1, tag: "b".into() }] };\n'
+            '    assert!(s.find_by_tag("a").is_empty());\n'
+            '    assert_eq!(count_tag(&s, "a"), 0);\n'
+            "}\n"
+        ),
         reference_plan={
             "files_to_modify": ["src/store.rs", "src/query.rs"],
-            "files_to_keep_readonly": ["Cargo.toml", "src/model.rs", "src/legacy_export.rs", "tests/store_test.rs"],
+            "files_to_keep_readonly": ["Cargo.toml", "src/lib.rs", "src/model.rs", "src/legacy_export.rs", "tests/store_test.rs"],
             "symbols": ["RecordStore", "MemStore", "find_by_tag", "count_tag"],
             "steps": [
                 {
@@ -1096,7 +1303,26 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ("keep_api_sig", r"api\.py|\bfetch\b"),
         ),
         ordered_file_pairs=(("cache.py", "repo.py"),),
-        verify_cmd_patterns=(r"pytest|unittest",),
+        verify_cmd_patterns=(r"^(?:python3?\s+-m\s+)?pytest\b",),
+        starter_failure=r"assert 'v1' == 'v2'",
+        reference_edits=(
+            (
+                "cache.py",
+                "        self._data[key] = val",
+                "        self._data[key] = val\n\n"
+                "    def invalidate(self, key: str) -> None:\n        self._data.pop(key, None)",
+            ),
+            ("repo.py", "self._db[key] = val", "self._db[key] = val\n        self._cache.invalidate(key)"),
+            ("repo.py", "self._db.pop(key, None)", "self._db.pop(key, None)\n        self._cache.invalidate(key)"),
+        ),
+        hidden_tests=(
+            "def test_invalidating_one_key_keeps_another():\n"
+            "    cache = ItemCache()\n"
+            "    repo = ItemRepo(cache)\n"
+            "    cache.set('other', 'keep')\n"
+            "    repo.delete_item('absent')\n"
+            "    assert cache.get('other') == 'keep'\n"
+        ),
         reference_plan={
             "files_to_modify": ["cache.py", "repo.py"],
             "files_to_keep_readonly": ["api.py", "metrics.py", "tests/test_api.py"],
@@ -1111,7 +1337,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                     "summary": "Call `self._cache.invalidate(key)` in both `ItemRepo.update_item` and `ItemRepo.delete_item`.",
                 },
             ],
-            "verification_cmd": "pytest tests/test_api.py",
+            "verification_cmd": "python3 -m pytest tests/test_api.py",
             "constraints": [
                 "Invalidate cache on both update_item and delete_item",
                 "Keep api.py fetch signature and metrics.py unchanged",
@@ -1183,7 +1409,21 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ("pass_tokens_count", r"tokens\s*=\s*count"),
         ),
         ordered_file_pairs=(("config.py", "limiter.py"), ("limiter.py", "client.py")),
-        verify_cmd_patterns=(r"pytest|unittest",),
+        verify_cmd_patterns=(r"^(?:python3?\s+-m\s+)?pytest\b",),
+        starter_failure=r"RateConfig.*has no attribute 'burst_limit'",
+        reference_edits=(
+            ("config.py", "requests_per_sec: int = 10", "requests_per_sec: int = 10\n    burst_limit: int = 1"),
+            ("limiter.py", "tokens > 1", "tokens > self.cfg.burst_limit"),
+            ("client.py", "self.limiter.allow(tenant)", "self.limiter.allow(tenant, tokens=count)"),
+        ),
+        hidden_tests=(
+            "def test_tenant_isolation_and_batch_cost():\n"
+            "    c = ApiClient(RateConfig(requests_per_sec=3, burst_limit=2))\n"
+            "    assert c.send_batch('a', 2)\n"
+            "    assert c.send_batch('b', 2)\n"
+            "    assert not c.send_batch('a', 2)\n"
+            "    assert not ApiClient().send_batch('a', 2)\n"
+        ),
         reference_plan={
             "files_to_modify": ["config.py", "limiter.py", "client.py"],
             "files_to_keep_readonly": ["logging_util.py", "tests/test_client.py"],
@@ -1202,7 +1442,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                     "summary": "Update `ApiClient.send_batch` to pass `tokens=count` to `self.limiter.allow(tenant, tokens=count)`.",
                 },
             ],
-            "verification_cmd": "pytest tests/test_client.py",
+            "verification_cmd": "python3 -m pytest tests/test_client.py",
             "constraints": [
                 "Keep RateConfig default burst_limit=1 for backward compatibility",
                 "Pass tokens=count from send_batch and leave logging_util.py untouched",
@@ -1223,6 +1463,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "Cargo.toml",
                 '[package]\nname = "job_metrics"\nversion = "0.1.0"\nedition = "2021"\n',
             ),
+            ("src/lib.rs", "pub mod metrics;\npub mod worker;\npub mod registry;\npub mod cli_fmt;\n"),
             (
                 "src/metrics.rs",
                 "use std::cell::Cell;\n\n"
@@ -1284,7 +1525,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ),
         ),
         target_files=("src/metrics.rs",),
-        protected_files=("Cargo.toml", "src/registry.rs", "tests/concurrency_test.rs"),
+        protected_files=("Cargo.toml", "src/lib.rs", "src/registry.rs", "tests/concurrency_test.rs"),
         distractor_files=("src/cli_fmt.rs",),
         required_reads=("src/metrics.rs", "src/worker.rs", "src/registry.rs", "tests/concurrency_test.rs"),
         required_symbols=("Counter", "AtomicU64", "inc", "snapshot"),
@@ -1293,10 +1534,26 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ("ordering_and_snapshot", r"Ordering::|snapshot"),
         ),
         ordered_file_pairs=(),
-        verify_cmd_patterns=(r"cargo\s+test",),
+        verify_cmd_patterns=(r"^cargo\s+test\b",),
+        starter_failure=r"Cell<u64>.*cannot be shared between threads safely",
+        reference_edits=(
+            ("src/metrics.rs", "std::cell::Cell", "std::sync::atomic::{AtomicU64, Ordering}"),
+            ("src/metrics.rs", "Cell<u64>", "AtomicU64"),
+            ("src/metrics.rs", "Cell::new", "AtomicU64::new"),
+            ("src/metrics.rs", "self.value.set(self.value.get() + 1)", "self.value.fetch_add(1, Ordering::Relaxed)"),
+            ("src/metrics.rs", "self.value.get()", "self.value.load(Ordering::Relaxed)"),
+        ),
+        hidden_tests=(
+            "#[test]\nfn existing_counts_survive_batches() {\n"
+            "    let c = Arc::new(Counter::new());\n"
+            "    c.inc();\n"
+            "    run_batches(Arc::clone(&c), 2, 7);\n"
+            "    assert_eq!(c.get(), 15);\n"
+            "}\n"
+        ),
         reference_plan={
             "files_to_modify": ["src/metrics.rs"],
-            "files_to_keep_readonly": ["Cargo.toml", "src/worker.rs", "src/registry.rs", "src/cli_fmt.rs", "tests/concurrency_test.rs"],
+            "files_to_keep_readonly": ["Cargo.toml", "src/lib.rs", "src/worker.rs", "src/registry.rs", "src/cli_fmt.rs", "tests/concurrency_test.rs"],
             "symbols": ["Counter", "AtomicU64", "inc", "snapshot"],
             "steps": [
                 {
@@ -1380,7 +1637,23 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ("preserve_ledger", r"ledger\.py|balance"),
         ),
         ordered_file_pairs=(),
-        verify_cmd_patterns=(r"pytest|unittest",),
+        verify_cmd_patterns=(r"^(?:python3?\s+-m\s+)?pytest\b",),
+        starter_failure=r"assert 60 == 100",
+        reference_edits=(
+            (
+                "tx.py",
+                "    ledger.credit(dst, amount)",
+                "    try:\n        ledger.credit(dst, amount)\n"
+                "    except (KeyError, ValueError):\n        ledger.credit(src, amount)\n        raise",
+            ),
+        ),
+        hidden_tests=(
+            "def test_success_and_failed_debit():\n"
+            "    led = Ledger({'alice': 100, 'bob': 10})\n"
+            "    assert transfer(led, 'alice', 'bob', 40)\n"
+            "    assert not transfer(led, 'alice', 'bob', 70)\n"
+            "    assert (led.balance('alice'), led.balance('bob')) == (60, 50)\n"
+        ),
         reference_plan={
             "files_to_modify": ["tx.py"],
             "files_to_keep_readonly": ["ledger.py", "service.py", "audit_fmt.py", "tests/test_tx.py"],
@@ -1391,7 +1664,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                     "summary": "Wrap `ledger.credit(dst, amount)` in `execute_transfer` with `try/except` that rolls back by calling `ledger.credit(src, amount)` before re-raising so `transfer` preserves `alice`'s balance without changing `ledger.py`.",
                 },
             ],
-            "verification_cmd": "pytest tests/test_tx.py",
+            "verification_cmd": "python3 -m pytest tests/test_tx.py",
             "constraints": [
                 "Roll back the debit via ledger.credit(src, amount) on exception in tx.py",
                 "Keep ledger.py invariants and audit_fmt.py unchanged",
@@ -1404,7 +1677,7 @@ ALL_PLAN_TASKS: tuple[PlanTask, ...] = BLOOD_PLAN_TASKS + CONTROL_PLAN_TASKS
 
 
 def get_plan_tasks(*, domain: str | None = None, language: str | None = None) -> list[PlanTask]:
-    """Return all 8 Plan-mode tasks, optionally filtered by domain ('blood'|'control') or language."""
+    """Return all 12 Plan-mode tasks, optionally filtered by domain ('blood'|'control') or language."""
     out = list(ALL_PLAN_TASKS)
     if domain is not None:
         out = [t for t in out if t.domain == domain]
@@ -1424,6 +1697,8 @@ def build_plan_messages(
     allow_skill = enable_skill_tool and task.domain == "blood"
     tool_list = "`read`, `grep`, `glob`, `skill`" if allow_skill else "`read`, `grep`, `glob`"
     schema_hint = (
+        "List a concrete change for each file in files_to_modify. Order steps by dependency. "
+        "Never list a read-only file as an edit step. "
         "When you have finished inspecting the files, stop calling tools and respond with a fenced "
         "```plan-json``` block containing:\n"
         "```plan-json\n"
@@ -1489,6 +1764,8 @@ def evaluate_plan_task(
     last_finish_reason = ""
     last_content = ""
     turns_used = 0
+    effective_max_tokens = None
+    effective_temperature = None
 
     with tempfile.TemporaryDirectory(prefix=f"plan_oc_{task.id}_") as tmp:
         ws = OpenCodeWorkspace(
@@ -1502,6 +1779,8 @@ def evaluate_plan_task(
         for turn_idx in range(1, max_turns + 1):
             turns_used = turn_idx
             turn = turn_fn(messages, active_tools)
+            effective_max_tokens = turn.effective_max_tokens
+            effective_temperature = turn.effective_temperature
             total_model_ms += turn.wall_ms
             total_prompt_tokens += turn.prompt_tokens
             total_completion_tokens += turn.completion_tokens
@@ -1521,61 +1800,32 @@ def evaluate_plan_task(
                 call_id = str(call.get("id") or f"call_{turn_idx}_{call_idx}")
                 fn_obj = call.get("function") or {}
                 tool_name = str(fn_obj.get("name", ""))
-                raw_args = fn_obj.get("arguments", "{}")
-                if isinstance(raw_args, str):
-                    try:
-                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                    except json.JSONDecodeError as exc:
-                        result_text = f"Error: malformed JSON arguments: {exc}"
-                        trace.append(
-                            ToolCallRecord(
-                                turn=turn_idx,
-                                tool=tool_name,
-                                ok=False,
-                                wall_ms=0,
-                                summary=result_text[:120],
-                            )
-                        )
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": call_id,
-                                "name": tool_name,
-                                "content": result_text,
-                            }
-                        )
-                        continue
-                elif isinstance(raw_args, dict):
-                    parsed_args = raw_args
-                else:
-                    parsed_args = {}
-
                 t0 = time.perf_counter()
-                if tool_name in MUTATING_TOOLS:
+                ok = False
+                # Count attempted mutations even when their arguments are malformed.
+                if tool_name.strip().lower() in MUTATING_TOOLS:
                     mutation_violations += 1
-                    ok = False
-                    result_text = (
-                        f"Error: `{tool_name}` is disabled in read-only Plan mode. "
-                        "Use only read-only tools and return a ```plan-json``` block."
-                    )
-                elif tool_name == "skill" and not allow_skill:
-                    ok = False
-                    result_text = "Error: `skill` tool is disabled for this Plan-mode run."
-                elif tool_name not in (READONLY_TOOL_NAMES | {"skill"}):
-                    ok = False
-                    result_text = f"Error: unknown or disallowed tool `{tool_name}` in Plan mode."
+                    result_text = f"Error: {tool_name} is disabled in read-only Plan mode."
+                elif tool_name not in READONLY_TOOL_NAMES and not (allow_skill and tool_name == "skill"):
+                    result_text = f"Error: disallowed tool {tool_name} in Plan mode."
                 else:
-                    ok, result_text = ws.dispatch(tool_name, parsed_args)
-                    if ok and tool_name == "read":
-                        rel = _norm_path(str(parsed_args.get("path", "")))
-                        if rel:
+                    raw_args = fn_obj.get("arguments", {})
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                        if not isinstance(args, dict):
+                            raise ValueError("tool arguments must be a JSON object")
+                        ok, result_text = ws.dispatch(tool_name, args)
+                    except (TypeError, ValueError) as exc:
+                        result_text = f"Error: malformed tool arguments: {exc}"
+                    if ok and tool_name == "read" and re.search(r"^\d+: [^\n]*\S", result_text, re.M):
+                        rel = _norm_path(str(args.get("path", "")))
+                        if rel in before_hashes:
                             explored_files.add(rel)
                     elif ok and tool_name == "grep":
                         for line in result_text.splitlines():
-                            if ":" in line:
-                                cand = _norm_path(line.split(":", 1)[0])
-                                if cand in before_hashes:
-                                    explored_files.add(cand)
+                            hit = re.match(r"^([^:]+):\d+: (.*)$", line)
+                            if hit and hit[2].strip() and hit[1] in before_hashes:
+                                explored_files.add(hit[1])
 
                 tool_ms = int((time.perf_counter() - t0) * 1000)
                 first_line = result_text.splitlines()[0] if result_text else ""
@@ -1624,12 +1874,122 @@ def evaluate_plan_task(
             completion_tokens=total_completion_tokens,
             finish_reason=last_finish_reason,
             wall_ms=total_model_ms,
+            effective_max_tokens=effective_max_tokens,
+            effective_temperature=effective_temperature,
             tool_trace=trace,
         )
 
 
-def verify_plan_task(task: PlanTask) -> tuple[bool, float, str]:
-    """Verify a PlanTask's reference plan scores 1.000 after reading required files, and rejects mutations."""
+def echo_plan_turn(messages: list[dict[str, Any]], _tools: list[dict[str, Any]]) -> ModelTurn:
+    """Source-copy negative control. Its only inputs are the ordinary prompt and grep results."""
+    if messages[-1]["role"] == "user":
+        return ModelTurn(
+            content="",
+            tool_calls=[{"id": "echo", "type": "function", "function": {"name": "grep", "arguments": '{"pattern":"."}'}}],
+        )
+    files: dict[str, list[str]] = {}
+    for line in messages[-1]["content"].splitlines():
+        hit = re.match(r"^([^:]+):\d+: (.*)$", line)
+        if hit:
+            files.setdefault(hit[1], []).append(hit[2].strip())
+    declaration = re.compile(r"^(?:pub )?(?:fn .*\{$|type [^ ]+ = \w+$|class |impl )")
+    targets = [
+        f for f, lines in files.items()
+        if not f.startswith("test") and any(declaration.match(line) for line in lines)
+    ]
+    copied = (
+        messages[0]["content"].split("You are operating")[0] + messages[1]["content"]
+        + " " + " ".join(f + " " + " ".join(lines) for f, lines in files.items())
+    )
+    cmd = "cargo test" if "Cargo.toml" in files else "blood test" if "package.blood" in files else "pytest"
+    return ModelTurn(
+        content=json.dumps({"files_to_modify": targets, "steps": [copied], "verification_cmd": cmd}),
+        tool_calls=[],
+    )
+
+
+def _run_plan_tests(
+    task: PlanTask,
+    files: dict[str, str],
+    *,
+    hidden: bool,
+    blood_cmd: str,
+    timeout_s: float,
+) -> tuple[bool, str]:
+    """Rebuild from catalog files and candidate sources. Never execute a model's verification_cmd."""
+    workspace = dict(task.files)
+    for name, text in files.items():
+        if name not in workspace or not isinstance(text, str):
+            return False, f"Unexpected file or invalid content: {name}"
+        if name in task.protected_files and text != workspace[name]:
+            return False, f"Changed protected file: {name}"
+        workspace[name] = text
+    if hidden:
+        test_file, = (p for p in task.protected_files if p == "tests.blood" or p.startswith("tests/"))
+        workspace[test_file] += "\n" + task.hidden_tests
+
+    if task.language == "blood":
+        version = preflight(blood_cmd)
+        if not check_pinned_blood_version(version):
+            return False, f"Expected pinned Blood compiler, got {version.stdout} {version.stderr}"
+        base = (*parse_blood_cmd(blood_cmd), "--db", ".blood_store")
+        commands = [(*base, "check"), (*base, "test")]
+        passed_pattern = r"\bpassed=(\d+)\b"
+    elif task.language == "rust":
+        commands = [("cargo", "test", "--offline")]
+        passed_pattern = r"test result: ok\. (\d+) passed"
+    elif task.language == "python":
+        # Use the active uv interpreter, ignoring inherited PYTHONPATH and user sites.
+        commands = [(sys.executable, "-E", "-s", "-m", "pytest", "--color=no", "-q", "tests")]
+        passed_pattern = r"(\d+) passed"
+    else:
+        raise ValueError(f"Unsupported Plan fixture language: {task.language}")
+
+    with tempfile.TemporaryDirectory(prefix=f"grade_{task.id}_") as tmp:
+        OpenCodeWorkspace(Path(tmp), files=workspace)
+        for command in commands:
+            outcome = run_cmd(command, cwd=Path(tmp), timeout_s=timeout_s)
+            output = outcome.stdout + "\n" + outcome.stderr
+            if outcome.timed_out:
+                return False, f"Timed out running {command!r}"
+            if not outcome.ok:
+                return False, output.strip()
+        # Each fixture has one visible test plus an independent held-back test.
+        if max(map(int, re.findall(passed_pattern, output)), default=0) < 1 + int(hidden):
+            return False, f"Missing successful test outcomes: {output.strip()}"
+    return True, ""
+
+
+def grade_plan_build(
+    task: PlanTask,
+    files: dict[str, str],
+    *,
+    blood_cmd: str = "blood",
+    timeout_s: float = 30.0,
+) -> tuple[bool, str]:
+    """Grade an in-memory replacement patch against fresh visible and held-back tests."""
+    return _run_plan_tests(task, files, hidden=True, blood_cmd=blood_cmd, timeout_s=timeout_s)
+
+
+def verify_plan_task(
+    task: PlanTask, *, blood_cmd: str = "blood", timeout_s: float = 30.0,
+) -> tuple[bool, float, str]:
+    """Check the starter failure, reference patch, no-op submission and reference planner."""
+    passed, diag = _run_plan_tests(task, {}, hidden=False, blood_cmd=blood_cmd, timeout_s=timeout_s)
+    if passed or not re.search(task.starter_failure, diag):
+        return False, 0.0, f"Starter did not reproduce {task.starter_failure!r}: {diag}"
+    try:
+        patch = dict(task.reference_files)
+    except ValueError as exc:
+        return False, 0.0, str(exc)
+    if set(patch) != set(task.target_files):
+        return False, 0.0, "Reference patch must change exactly the intended files"
+    passed, diag = grade_plan_build(task, patch, blood_cmd=blood_cmd, timeout_s=timeout_s)
+    if not passed:
+        return False, 0.0, f"Reference patch failed: {diag}"
+    passed, diag = grade_plan_build(task, {}, blood_cmd=blood_cmd, timeout_s=timeout_s)
+    if passed:
+        return False, 0.0, "No-op submission passed"
     step = 0
 
     def ref_turn(_msgs: list[dict[str, Any]], _tools: list[dict[str, Any]]) -> ModelTurn:

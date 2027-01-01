@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .opencode import (
     OPENCODE_TOOLS,
@@ -1096,7 +1096,36 @@ def evaluate_control_task(
     timeout_s: float = 60.0,
 ) -> TaskRun:
     """Run the OpenCode multi-turn tool loop on one non-Blood control task."""
-    messages = build_control_messages(task)
+    def grade(files: dict[str, str]) -> GradeResult:
+        with tempfile.TemporaryDirectory(prefix="ctrl_grade_") as clean:
+            grading = OpenCodeWorkspace(Path(clean), files=files)
+            return grade_control_workspace(task, grading.root, timeout_s=timeout_s)
+
+    return evaluate_build(
+        task, messages=build_control_messages(task), model=model, turn_fn=turn_fn,
+        max_turns=max_turns, timeout_s=timeout_s, grade=grade,
+    )
+
+
+class BuildTask(Protocol):
+    id: str
+    language: str
+    files: tuple[tuple[str, str], ...]
+    protected_files: tuple[str, ...]
+
+
+def evaluate_build(
+    task: BuildTask,
+    *,
+    messages: list[dict[str, Any]],
+    model: str,
+    turn_fn: Callable[[list[dict[str, Any]], list[dict[str, Any]]], ModelTurn],
+    max_turns: int,
+    timeout_s: float,
+    grade: Callable[[dict[str, str]], GradeResult],
+    blood_cmd: str = "blood",
+) -> TaskRun:
+    """Shared fixed-budget Build loop. Grade only the exported submission."""
     trace: list[ToolCallRecord] = []
     total_model_ms = 0
     total_prompt_tokens = 0
@@ -1113,6 +1142,7 @@ def evaluate_control_task(
             files=dict(task.files),
             protected_files=frozenset(task.protected_files),
             shell_timeout_s=timeout_s,
+            blood_cmd=blood_cmd,
         )
         for turn_idx in range(1, max_turns + 1):
             turns_used = turn_idx
@@ -1188,14 +1218,12 @@ def evaluate_control_task(
                 )
 
         files, diff = ws.submission(dict(task.files))
-        with tempfile.TemporaryDirectory(prefix="ctrl_grade_") as clean:
-            grading = OpenCodeWorkspace(Path(clean), files=files)
-            grade = grade_control_workspace(task, grading.root, timeout_s=timeout_s)
+        verdict = grade(files)
         attempt = AttemptRecord(
             attempt=1,
             raw_response=last_content,
             extracted_code=diff,
-            grade=grade,
+            grade=verdict,
             prompt_tokens_est=_estimate_messages_tokens(messages),
             prompt_tokens=total_prompt_tokens,
             completion_tokens=total_completion_tokens,
@@ -1206,11 +1234,11 @@ def evaluate_control_task(
         )
         return TaskRun(
             task_id=task.id,
-            split="control",
-            family=f"control_{task.language}",
+            split="control" if isinstance(task, ControlTask) else "plan_build",
+            family=f"control_{task.language}" if isinstance(task, ControlTask) else f"plan_{task.language}",
             context_mode="none",
             model=model,
-            passed=grade.passed,
+            passed=verdict.passed,
             attempts=[attempt],
             harness=HarnessMode.OPENCODE.value,
             tool_turns=turns_used,

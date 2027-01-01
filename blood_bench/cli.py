@@ -195,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         "verify-plan",
         help="Verify the 12-task multi-file OpenCode Plan-mode suite (6 Blood + 6 Rust/Python)",
     )
+    p_vplan.add_argument("--blood-cmd", default="blood")
     p_vplan.add_argument("--domain", choices=["blood", "control"], default=None)
     p_vplan.add_argument("--lang", choices=["blood", "rust", "python"], default=None)
 
@@ -220,6 +221,10 @@ def main(argv: list[str] | None = None) -> int:
     p_rplan.add_argument("--timeout-s", type=float, default=120.0)
     p_rplan.add_argument("--api-key-env", default="")
     p_rplan.add_argument("--out", type=Path, default=None)
+    p_rplan.add_argument("--builder-model", help="Also compare all four plan arms on this fixed builder")
+    p_rplan.add_argument("--builder-base-url", help="Defaults to the planner endpoint")
+    p_rplan.add_argument("--builder-max-turns", type=int, default=24)
+    p_rplan.add_argument("--blood-cmd", default="blood")
 
     p_srv = sub.add_parser(
         "serve",
@@ -904,7 +909,7 @@ def main(argv: list[str] | None = None) -> int:
         tasks = get_plan_tasks(domain=args.domain, language=args.lang)
         passed = 0
         for task in tasks:
-            ok, score, diag = verify_plan_task(task)
+            ok, score, diag = verify_plan_task(task, blood_cmd=args.blood_cmd)
             if ok:
                 passed += 1
                 print(f"PASS  {task.id:32s}  domain={task.domain:7s}  lang={task.language:6s}  score={score:.3f}")
@@ -917,6 +922,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if passed == len(tasks) else 1
 
     if args.command == "run-plan":
+        if args.builder_model and not args.out:
+            parser.error("--builder-model requires --out to retain paired outcomes")
+        if args.max_turns < 1 or args.builder_max_turns < 1:
+            parser.error("turn limits must be positive")
         mode = ContextMode(args.mode)
         skill_text: str | None = None
         if mode is ContextMode.FULL_SKILL:
@@ -939,6 +948,18 @@ def main(argv: list[str] | None = None) -> int:
 
         tasks = get_plan_tasks(domain=args.domain, language=args.lang)
         enable_skill_tool = not args.no_skill_tool
+
+        paired = []
+        if args.builder_model and any(t.domain == "blood" for t in tasks):
+            if not check_pinned_blood_version(preflight(args.blood_cmd)):
+                parser.error("paired builds require the pinned Blood compiler")
+
+        def complete_builder(messages, tools):
+            return chat_complete_tools(
+                base_url=args.builder_base_url or args.base_url, model=args.builder_model,
+                messages=messages, tools=tools, api_key=api_key if not args.builder_base_url else "",
+                temperature=args.temperature, max_tokens=args.max_tokens, seed=args.seed, timeout_s=args.timeout_s,
+            )
 
         def complete_plan_tools(messages: list[dict[str, object]], tools: list[dict[str, object]]):
             return chat_complete_tools(
@@ -967,6 +988,13 @@ def main(argv: list[str] | None = None) -> int:
                 max_turns=args.max_turns,
             )
             runs.append(tr)
+            if args.builder_model:
+                from .handoff import paired_builds
+
+                paired.append(paired_builds(
+                    task, tr, builder=args.builder_model, turn_fn=complete_builder,
+                    max_turns=args.builder_max_turns, seed=args.seed, blood_cmd=args.blood_cmd,
+                ))
             if tr.passed:
                 pass_total += 1
                 tag = f"PASS@{tr.tool_turns}t"
@@ -988,6 +1016,8 @@ def main(argv: list[str] | None = None) -> int:
         summary: dict[str, object] = {
             "model": args.model,
             "suite": "plan",
+            "effective_max_tokens": runs[0].effective_max_tokens if runs else None,
+            "effective_temperature": runs[0].effective_temperature if runs else None,
             "domain": args.domain or "all",
             "language": args.lang or "all",
             "mode": mode.value,
@@ -1041,6 +1071,15 @@ def main(argv: list[str] | None = None) -> int:
             with args.out.open("w", encoding="utf-8") as f:
                 for tr in runs:
                     f.write(json.dumps(dataclasses.asdict(tr), ensure_ascii=False) + "\n")
+            if paired:
+                pairs_path = args.out.with_suffix(".paired.jsonl")
+                pairs_path.write_text("".join(json.dumps(row) + "\n" for row in paired), encoding="utf-8")
+                summary["paired_builds"] = {
+                    "builder": args.builder_model, "file": pairs_path.name,
+                    "passes": {arm: sum(row["arms"][arm]["passed"] for row in paired)
+                               for arm in paired[0]["arms"]},
+                    "paired_deltas": [row["vs_no_plan"] for row in paired],
+                }
             summary_path = args.out.with_suffix(".summary.json")
             summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
             print(f"Wrote {args.out} and {summary_path}")

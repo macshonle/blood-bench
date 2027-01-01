@@ -375,6 +375,8 @@ class OpenCodeWorkspace:
         limit = max(1, min(500, int(args.get("limit", 200) or 200)))
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
         sliced = lines[offset - 1 : offset - 1 + limit]
+        if not any(line.strip() for line in sliced):
+            return False, "Error: no nonempty lines in requested span."
         numbered = [f"{offset + i}: {line}" for i, line in enumerate(sliced)]
         end_line = offset + len(sliced) - 1
         if end_line < len(lines):
