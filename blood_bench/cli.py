@@ -232,6 +232,22 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("--max-records", type=int, default=0)
     p_tr.add_argument("--device", default=None)
 
+    p_osft = sub.add_parser(
+        "export-opencode-sft",
+        help="Stream nvidia/Nemotron-SFT-OpenCode-v1 into disjoint train/holdout JSONL slices",
+    )
+    p_osft.add_argument("--slice", required=True, choices=["opencode_build", "opencode_plan", "all"])
+    p_osft.add_argument("--dataset-id", default="nvidia/Nemotron-SFT-OpenCode-v1")
+    p_osft.add_argument("--subset", action="append", default=[], help="HF subset(s); defaults to standard 4 subsets")
+    p_osft.add_argument("--local-jsonl", type=Path, action="append", default=[], help="Offline/cached JSONL input(s)")
+    p_osft.add_argument("--train-out", type=Path, required=True)
+    p_osft.add_argument("--holdout-out", type=Path, required=True)
+    p_osft.add_argument("--max-train", type=int, default=2000)
+    p_osft.add_argument("--max-holdout", type=int, default=500)
+    p_osft.add_argument("--holdout-fraction", type=float, default=0.005)
+    p_osft.add_argument("--max-chars", type=int, default=24000)
+    p_osft.add_argument("--salt", default="blood-bench-opencode-v1")
+
     args = parser.parse_args(argv)
 
     if args.command == "preflight":
@@ -831,6 +847,37 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Saved {meta['arm']} ({meta['adapter_kind']}) to {meta['out_path']} "
             f"[trainable={meta['total_trainable_params']:,} FP32 params / {meta['fp32_mib']} MiB]"
+        )
+        return 0
+
+    if args.command == "export-opencode-sft":
+        from .opencode_sft import (
+            DEFAULT_SUBSETS,
+            export_opencode_slice,
+            iter_hf_streaming,
+            iter_local_jsonl,
+        )
+
+        if args.local_jsonl:
+            records = iter_local_jsonl(args.local_jsonl)
+        else:
+            subsets = tuple(args.subset) if args.subset else DEFAULT_SUBSETS
+            records = iter_hf_streaming(dataset_id=args.dataset_id, subsets=subsets)
+        res = export_opencode_slice(
+            records,
+            slice_name=args.slice,
+            train_out=args.train_out,
+            holdout_out=args.holdout_out,
+            max_train=args.max_train,
+            max_holdout=args.max_holdout,
+            holdout_fraction=args.holdout_fraction,
+            max_chars=args.max_chars,
+            salt=args.salt,
+        )
+        print(
+            f"Exported {res.slice_name}: train={res.train_count} ({res.train_path}, sha256={res.train_sha256[:12]}), "
+            f"holdout={res.holdout_count} ({res.holdout_path}, sha256={res.holdout_sha256[:12]}), "
+            f"skipped_blood={res.skipped_blood_contamination}, skipped_filter={res.skipped_filter}"
         )
         return 0
 
