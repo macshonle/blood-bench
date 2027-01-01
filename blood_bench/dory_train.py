@@ -33,7 +33,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .dory_server import render_dory_chat
+from .dory_server import load_safetensors_with_meta, render_dory_chat
 from .dory_torch import (
     DORY_GDP_SITES,
     DoryTokenizer,
@@ -54,6 +54,7 @@ class DoryTrainConfig:
     distill_path: Path | None = None
     skill_path: Path | None = None
     teacher_cache_path: Path | None = None
+    init_s0_path: Path | None = None
     loss: str = "kl"  # "kl" or "ce"
     student_mode: str = "tiny_anchor"  # "tiny_anchor" or "no_anchor"
     passes: int = 4
@@ -101,6 +102,35 @@ def save_safetensors_f32(
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + bytes(blobs))
+
+
+def load_s0_init_tensors(
+    path: Path,
+    expected_keys: tuple[str, ...],
+    expected_shape: tuple[int, int, int],
+    device: torch.device,
+) -> tuple[dict[str, torch.Tensor], str]:
+    """Load FP32 `S0` warm-start tensors from a standalone `s0` or `bundle` safetensors file."""
+    import numpy as np
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing --init-s0 checkpoint: {path}")
+    raw_map, meta = load_safetensors_with_meta(path)
+    kind = meta.get("adapter_kind", "s0")
+    out: dict[str, torch.Tensor] = {}
+    for key in expected_keys:
+        raw_key = f"s0.{key}" if (kind == "bundle" or f"s0.{key}" in raw_map) else key
+        if raw_key not in raw_map:
+            raise ValueError(f"Warm-start S0 checkpoint {path} missing site key {raw_key!r}")
+        shape, buf = raw_map[raw_key]
+        if tuple(shape) != expected_shape:
+            raise ValueError(
+                f"Warm-start S0 shape mismatch for {raw_key!r} in {path}: "
+                f"got {tuple(shape)}, expected {expected_shape}"
+            )
+        arr = torch.from_numpy(np.frombuffer(buf, dtype=np.float32).reshape(shape).copy())
+        out[key] = arr.to(device=device, dtype=torch.float32)
+    return out, hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _load_train_records(distill_path: Path, *, max_records: int = 0) -> list[dict[str, Any]]:
@@ -430,12 +460,22 @@ def train_dory_adapter(
     s0_params: dict[str, nn.Parameter] | None = None
     o_params: dict[str, nn.Parameter] | None = None
     lora_params: dict[str, tuple[nn.Parameter, nn.Parameter, float]] | None = None
+    init_s0_sha256: str | None = None
 
     if want_s0:
-        s0_params = {
-            f"p{site}": nn.Parameter(torch.zeros((hv, dv, dk), device=device, dtype=torch.float32))
-            for site in DORY_GDP_SITES
-        }
+        if cfg.init_s0_path is not None:
+            init_tensors, init_s0_sha256 = load_s0_init_tensors(
+                cfg.init_s0_path,
+                tuple(f"p{site}" for site in DORY_GDP_SITES),
+                (hv, dv, dk),
+                device,
+            )
+            s0_params = {k: nn.Parameter(v) for k, v in init_tensors.items()}
+        else:
+            s0_params = {
+                f"p{site}": nn.Parameter(torch.zeros((hv, dv, dk), device=device, dtype=torch.float32))
+                for site in DORY_GDP_SITES
+            }
     if want_o:
         o_params = {
             f"p{site}": nn.Parameter(torch.zeros((hv, dv, dk), device=device, dtype=torch.float32))
@@ -601,6 +641,8 @@ def train_dory_adapter(
         "seed": str(cfg.seed),
         "distill_sha256": distill_sha256,
     }
+    if init_s0_sha256 is not None:
+        st_meta["init_s0_sha256"] = init_s0_sha256
     if want_d:
         st_meta.update(
             {
@@ -654,6 +696,8 @@ def train_dory_adapter(
         "teacher_precompute_s": teacher_precompute_s,
         "teacher_cache_hit": teacher_cache_hit,
         "teacher_cache_path": str(cfg.teacher_cache_path) if cfg.teacher_cache_path is not None else None,
+        "init_s0_path": str(cfg.init_s0_path) if (want_s0 and cfg.init_s0_path is not None) else None,
+        "init_s0_sha256": init_s0_sha256,
         "fla_chunk_gdr": fla_chunk_gdr_available(),
         "cuda_memory": cuda_mem,
         "epochs_log": epoch_metrics,

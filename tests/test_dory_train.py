@@ -249,6 +249,7 @@ def test_dory_logits_start_and_teacher_cache_and_opencode_sft(tmp_path: Path) ->
             out_path=tmp_path / "s0_d.safetensors",
             distill_path=distill,
             teacher_cache_path=cache_path,
+            init_s0_path=tmp_path / "s0.safetensors",
             loss="kl",
             passes=2,
             epochs=1,
@@ -262,6 +263,7 @@ def test_dory_logits_start_and_teacher_cache_and_opencode_sft(tmp_path: Path) ->
     )
     assert meta2["teacher_cache_hit"] is True
     assert meta2["adapter_kind"] == "bundle"
+    assert meta2["init_s0_sha256"] is not None
 
     # Mismatched top_k must fail fast instead of silently loading stale logits.
     with pytest.raises(ValueError, match="metadata mismatch"):

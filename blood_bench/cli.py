@@ -232,6 +232,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional .pt path to save/reuse precomputed teacher top-k logits across arms",
     )
+    p_tr.add_argument(
+        "--init-s0",
+        type=Path,
+        default=None,
+        help="Optional .safetensors checkpoint (e.g. s0_snapshot) to warm-start trainable S0",
+    )
     p_tr.add_argument("--loss", choices=["kl", "ce"], default="kl", help="Top-k raw-logit KL or hard-label CE")
     p_tr.add_argument("--student-mode", choices=["tiny_anchor", "no_anchor"], default="tiny_anchor")
     p_tr.add_argument("--passes", type=int, default=4, choices=[1, 2, 3, 4])
@@ -294,6 +300,12 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help="Optional .pt path to save/reuse precomputed teacher top-k logits across arms",
+    )
+    p_ntr.add_argument(
+        "--init-s0",
+        type=Path,
+        default=None,
+        help="Optional .safetensors checkpoint (e.g. s0_snapshot) to warm-start trainable S0",
     )
     p_ntr.add_argument("--loss", choices=["kl", "ce"], default="kl")
     p_ntr.add_argument("--student-mode", choices=["tiny_anchor", "no_anchor"], default="tiny_anchor")
@@ -891,6 +903,7 @@ def main(argv: list[str] | None = None) -> int:
             distill_path=args.distill_path,
             skill_path=args.skill_path,
             teacher_cache_path=args.teacher_cache,
+            init_s0_path=args.init_s0,
             loss=args.loss,
             student_mode=args.student_mode,
             passes=args.passes,
@@ -961,6 +974,7 @@ def main(argv: list[str] | None = None) -> int:
             distill_path=args.distill_path,
             skill_path=args.skill_path,
             teacher_cache_path=args.teacher_cache,
+            init_s0_path=args.init_s0,
             loss=args.loss,
             student_mode=args.student_mode,
             epochs=args.epochs,

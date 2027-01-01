@@ -40,7 +40,13 @@ from torch import nn
 from torch.nn import functional as F
 
 from .dory_server import render_dory_chat
-from .dory_train import VALID_ARMS, _load_train_records, _student_messages_for_mode, save_safetensors_f32
+from .dory_train import (
+    VALID_ARMS,
+    _load_train_records,
+    _student_messages_for_mode,
+    load_s0_init_tensors,
+    save_safetensors_f32,
+)
 from .nemotron_hooks import (
     NemotronStateAdapter,
     TinyNemotronMamba2Model,
@@ -57,6 +63,7 @@ class NemotronTrainConfig:
     distill_path: Path | None = None
     skill_path: Path | None = None
     teacher_cache_path: Path | None = None
+    init_s0_path: Path | None = None
     loss: str = "kl"  # "kl" or "ce"
     student_mode: str = "tiny_anchor"  # "tiny_anchor" or "no_anchor"
     epochs: int = 4
@@ -407,8 +414,19 @@ def train_nemotron_adapter(
 
     sites = discover_mamba2_sites(model)
     state_adapter: NemotronStateAdapter | None = None
+    init_s0_sha256: str | None = None
     if want_s0 or want_o:
         state_adapter = NemotronStateAdapter(sites, use_s0=want_s0, use_o=want_o, device=device)
+        if want_s0 and cfg.init_s0_path is not None:
+            init_tensors, init_s0_sha256 = load_s0_init_tensors(
+                cfg.init_s0_path,
+                tuple(s.key for s in sites),
+                sites[0].shape,
+                device,
+            )
+            with torch.no_grad():
+                for k, v in init_tensors.items():
+                    state_adapter.s0[k].copy_(v)
 
     lora_params: dict[str, tuple[nn.Parameter, nn.Parameter, float]] | None = None
     if want_d:
@@ -569,6 +587,8 @@ def train_nemotron_adapter(
         "seed": str(cfg.seed),
         "distill_sha256": distill_sha256,
     }
+    if init_s0_sha256 is not None:
+        st_meta["init_s0_sha256"] = init_s0_sha256
     if want_d:
         st_meta.update(
             {
@@ -621,6 +641,8 @@ def train_nemotron_adapter(
         "teacher_precompute_s": teacher_precompute_s,
         "teacher_cache_hit": teacher_cache_hit,
         "teacher_cache_path": str(cfg.teacher_cache_path) if cfg.teacher_cache_path is not None else None,
+        "init_s0_path": str(cfg.init_s0_path) if (want_s0 and cfg.init_s0_path is not None) else None,
+        "init_s0_sha256": init_s0_sha256,
         "cuda_memory": cuda_mem,
         "epochs_log": epoch_metrics,
         "telemetry": telemetry,

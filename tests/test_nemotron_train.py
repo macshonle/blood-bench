@@ -102,7 +102,7 @@ def test_nemotron_s0_snapshot_and_kl_training(tmp_path: Path) -> None:
     assert od_meta["lora_params"] > 0
     assert od_meta["epochs_log"][-1]["mean_loss"] < od_meta["epochs_log"][0]["mean_loss"]
 
-    # 3. Reuse teacher cache cleanly for s0+d
+    # 3. Reuse teacher cache cleanly and warm-start S0 from s0_snapshot for s0+d
     s0d_meta = train_nemotron_adapter(
         model,
         tok,
@@ -111,6 +111,7 @@ def test_nemotron_s0_snapshot_and_kl_training(tmp_path: Path) -> None:
             out_path=tmp_path / "s0_d.safetensors",
             distill_path=distill,
             teacher_cache_path=cache_path,
+            init_s0_path=snap_out,
             loss="kl",
             epochs=1,
             lr=1e-2,
@@ -123,6 +124,7 @@ def test_nemotron_s0_snapshot_and_kl_training(tmp_path: Path) -> None:
     )
     assert s0d_meta["teacher_cache_hit"] is True
     assert s0d_meta["adapter_kind"] == "bundle"
+    assert s0d_meta["init_s0_sha256"] is not None
 
     raw_od, _ = load_safetensors_with_meta(od_out)
     # Disjoint placement must not attach LoRA to Mamba layers 0, 2, or 5.
