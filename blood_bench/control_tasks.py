@@ -14,10 +14,11 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from .families import task_family_id
 from .opencode import (
     OPENCODE_TOOLS,
     ModelTurn,
@@ -51,6 +52,10 @@ class ControlTask:
     protected_files: tuple[str, ...]
     test_command: tuple[str, ...]
     reference_files: tuple[tuple[str, str], ...]
+    family_id: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "family_id", task_family_id(self.id))
 
 
 def _cargo_toml(name: str) -> str:

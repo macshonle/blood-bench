@@ -33,6 +33,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .catalog import TINY_ANCHOR, TINY_ANCHOR_OPENCODE
 from .dory_server import load_safetensors_with_meta, render_dory_chat
 from .dory_torch import (
     DORY_GDP_SITES,
@@ -147,6 +148,12 @@ def _load_train_records(distill_path: Path, *, max_records: int = 0) -> list[dic
         records.append(rec)
     if not records:
         raise ValueError(f"No training records found in {distill_path}")
+    if distill_path.name.startswith("distill_v3_") or any("intervention" in r for r in records):
+        lock = Path(__file__).resolve().parents[1] / "scripts" / "distill_v3.lock.json"
+        pack = json.loads(lock.read_text(encoding="utf-8"))["packs"].get(distill_path.name)
+        if (not pack or pack["records"] != len(records)
+                or pack["sha256"] != hashlib.sha256(distill_path.read_bytes()).hexdigest()):
+            raise ValueError(f"Unrecognized or modified v3 pack: {distill_path}")
     if max_records > 0:
         records = records[:max_records]
     return records
@@ -158,7 +165,11 @@ def _student_messages_for_mode(messages: list[dict[str, Any]], student_mode: str
     if student_mode == "no_anchor":
         out = [dict(m) for m in messages]
         if out and out[0].get("role") == "system":
-            out[0]["content"] = "Write valid, self-contained Blood code in a single ```blood code block."
+            text = str(out[0]["content"])
+            if text.startswith(TINY_ANCHOR_OPENCODE):
+                out[0]["content"] = text.removeprefix(TINY_ANCHOR_OPENCODE).lstrip()
+            else:
+                out[0]["content"] = text.replace(TINY_ANCHOR, "Write valid, self-contained Blood code in a single ```blood code block.")
         return out
     raise ValueError(f"Unsupported student_mode: {student_mode!r}")
 
@@ -169,8 +180,9 @@ def _encode_example(
     target_completion: str,
     *,
     max_seq_len: int,
+    tools: list[dict[str, Any]] | None = None,
 ) -> tuple[list[int], list[int]]:
-    prompt_str = render_dory_chat(messages, enable_thinking=False, add_generation_prompt=True)
+    prompt_str = render_dory_chat(messages, tools=tools, enable_thinking=False, add_generation_prompt=True)
     target_str = target_completion.strip() + "<|im_end|>\n"
     prompt_ids = list(tokenizer.encode(prompt_str))
     target_ids = list(tokenizer.encode(target_str))
@@ -179,6 +191,8 @@ def _encode_example(
     if not target_ids:
         raise ValueError("Rendered target_completion encoded to 0 tokens")
     if max_seq_len > 0 and len(prompt_ids) + len(target_ids) > max_seq_len:
+        if tools:
+            raise ValueError("Tool example exceeds rendered token budget")
         # Preserve the full prompt when possible and trim tail target tokens;
         # if prompt itself is huge, keep at least 32 target tokens.
         keep_target = max(32, max_seq_len - len(prompt_ids))
@@ -212,7 +226,7 @@ def _precompute_teacher_topk(
         model.set_loops(passes)
         for rec in records:
             prompt_str = render_dory_chat(
-                rec["teacher_messages"], enable_thinking=False, add_generation_prompt=True
+                rec["teacher_messages"], tools=rec.get("tools"), enable_thinking=False, add_generation_prompt=True
             )
             target_str = str(rec["target_completion"]).strip() + "<|im_end|>\n"
             t_prompt = list(tokenizer.encode(prompt_str))
@@ -222,7 +236,7 @@ def _precompute_teacher_topk(
                 tokenizer,
                 rec["student_messages"],
                 str(rec["target_completion"]),
-                max_seq_len=max_seq_len,
+                max_seq_len=max_seq_len, tools=rec.get("tools"),
             )
             t_target = t_target[: len(s_target)]
 
@@ -404,7 +418,7 @@ def train_dory_adapter(
                 tokenizer,
                 s_msgs,
                 target_text,
-                max_seq_len=cfg.max_seq_len,
+                max_seq_len=cfg.max_seq_len, tools=rec.get("tools"),
             )
         )
 

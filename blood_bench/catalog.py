@@ -7,7 +7,9 @@ Run `uv run blood-bench verify-refs` to confirm every reference solution passes
 
 from __future__ import annotations
 
+import json
 import re
+from functools import lru_cache
 
 from .algo_tasks import ALGO_EVAL_TASKS, ALGO_TRAIN_TASKS
 from .confirm_tasks import CONFIRM_TASKS
@@ -715,49 +717,121 @@ def get_tasks(
     return out
 
 
-def _word_tokens(text: str) -> list[str]:
-    return re.findall(r"[A-Za-z0-9_]+", text.lower())
+def _heldout_tasks():
+    # Lazy imports avoid the catalog → harness → runner → catalog cycle.
+    from .control_tasks import get_control_tasks
+    from .plan_tasks import get_plan_tasks
+
+    return (*get_tasks(split=Split.EVAL), *get_tasks(split=Split.CONFIRM),
+            *get_plan_tasks(), *get_control_tasks())
 
 
-def check_train_eval_overlap(ngram: int = 8) -> list[tuple[str, str, str]]:
-    """Return any shared n-token spans between train and held-out (eval + confirm) prompts/signatures."""
-    train_spans: dict[tuple[str, ...], str] = {}
-    for task in get_tasks(split=Split.TRAIN):
-        toks = _word_tokens(task.prompt + " " + task.signature_hint)
-        for i in range(max(0, len(toks) - ngram + 1)):
-            train_spans[tuple(toks[i : i + ngram])] = task.id
+def heldout_family_ids() -> frozenset[str]:
+    return frozenset(t.family_id for t in _heldout_tasks())
 
-    collisions: list[tuple[str, str, str]] = []
-    for task in (*get_tasks(split=Split.EVAL), *get_tasks(split=Split.CONFIRM)):
-        toks = _word_tokens(task.prompt + " " + task.signature_hint)
-        for i in range(max(0, len(toks) - ngram + 1)):
-            span = tuple(toks[i : i + ngram])
-            if span in train_spans:
-                collisions.append((train_spans[span], task.id, " ".join(span)))
-    return collisions
+
+def _heldout_texts(task):
+    yield task.prompt
+    if isinstance(task, Task):
+        yield task.signature_hint
+        yield task.reference_solution
+        yield task.test_harness
+        yield task.hidden_test_harness
+    else:
+        for _, text in (*task.files, *task.reference_files):
+            yield text
+        if hasattr(task, "reference_plan"):
+            yield json.dumps(task.reference_plan, sort_keys=True)
+            yield task.hidden_tests
+
+
+def _words(text: str, n: int):
+    tokens = re.findall(r"[A-Za-z0-9_]+", text.lower())
+    for i in range(len(tokens) - n + 1):
+        yield tuple(tokens[i:i+n])
+
+
+# Preserve punctuation, builtins, literals and the pattern of identifier reuse.
+# Normalize per window, so earlier declarations and different variable names
+# cannot shift the numbering. 44 lexical tokens cover the KMP fallback loop.
+_CODE = re.compile(r'//[^\n]*|[a-zA-Z_]\w*|\d+|[^\s]')
+_KEYWORDS = frozenset("""
+    fn pub priv namespace let for if else in while return match mut where type
+    impl struct enum needs fails provide catch fail test assert u64 i64 u8 bool
+    true false self Option Some None Vec str def class import from as use mod
+    """.split())
+_WIDTH = 44
+
+
+def _normalized(text: str):
+    tokens = [s for s in _CODE.findall(text) if not s.startswith("//")]
+    if not any(t in ("fn", "let", "while", "def", "for", "if", "where", "class", "return")
+               for t in tokens):
+        return
+    # Encode repeated identifiers as a distance to their preceding occurrence.
+    # A predecessor outside the window is a new identifier in that window.
+    last = {}
+    for i, token in enumerate(tokens):
+        if token.isidentifier() and token not in _KEYWORDS:
+            prev = last.get(token, -1)
+            last[token] = i
+            tokens[i] = i - prev
+    for i in range(len(tokens) - _WIDTH + 1):
+        window = tokens[i:i+_WIDTH]
+        if "`" in window or not ("{" in window or "=" in window or "return" in window):
+            continue
+        yield tuple(0 if isinstance(t, int) and t > j else t for j, t in enumerate(window))
+
+
+@lru_cache(maxsize=4)
+def _index(ngram: int):
+    if ngram < 1:
+        raise ValueError("ngram must be positive")
+    literal, normalized = {}, {}
+    for task in _heldout_tasks():
+        for text in _heldout_texts(task):
+            for span in _words(text, ngram):
+                literal.setdefault(span, set()).add(task.id)
+            for span in _normalized(text):
+                normalized.setdefault(span, set()).add(task.id)
+    return literal, normalized
+
+
+@lru_cache(maxsize=512)
+def _hits(text: str, ngram: int):
+    literal, normalized = _index(ngram)
+    hits = {}
+    for span in _words(text, ngram):
+        for task_id in literal.get(span, ()):
+            hits.setdefault(task_id, " ".join(span))
+    for span in _normalized(text):
+        for task_id in normalized.get(span, ()):
+            hits.setdefault(task_id, "normalized " + " ".join(map(str, span)))
+    return sorted(hits.items())
 
 
 def check_records_eval_overlap(
     records: list[tuple[str, str]],
     ngram: int = 12,
 ) -> list[tuple[str, str, str]]:
-    """Check exported training `(record_id, text)` pairs against all eval and confirm prompts, signatures, and solutions."""
-    eval_spans: dict[tuple[str, ...], str] = {}
-    for task in (*get_tasks(split=Split.EVAL), *get_tasks(split=Split.CONFIRM)):
-        for blob in (task.prompt, task.signature_hint, task.reference_solution):
-            toks = _word_tokens(blob)
-            for i in range(max(0, len(toks) - ngram + 1)):
-                eval_spans[tuple(toks[i : i + ngram])] = task.id
+    """Check actual text fields against all four observed evaluation suites."""
+    collisions = {}
+    for record_id, text in records:
+        for task_id, span in _hits(text, ngram):
+            collisions.setdefault((record_id, task_id), span)
+    return [(rid, tid, span) for (rid, tid), span in collisions.items()]
 
-    collisions: list[tuple[str, str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for rec_id, text in records:
-        toks = _word_tokens(text)
-        for i in range(max(0, len(toks) - ngram + 1)):
-            span = tuple(toks[i : i + ngram])
-            if span in eval_spans:
-                pair = (rec_id, eval_spans[span])
-                if pair not in seen:
-                    seen.add(pair)
-                    collisions.append((rec_id, eval_spans[span], " ".join(span)))
-    return collisions
+
+def check_train_eval_overlap(ngram: int = 8) -> list[tuple[str, str, str]]:
+    """Screen train prompts, signatures, and longer solution spans for leakage."""
+    if ngram < 1:
+        raise ValueError("ngram must be positive")
+    train = [t for t in get_tasks(Split.TRAIN) if t.family_id not in heldout_family_ids()]
+    short = {span: t.id for t in _heldout_tasks()
+             for span in _words(t.prompt + " " + getattr(t, "signature_hint", ""), ngram)}
+    hits = [(t.id, short[span], " ".join(span)) for t in train
+            for span in _words(t.prompt + " " + t.signature_hint, ngram) if span in short]
+    return hits + check_records_eval_overlap(
+        [(t.id, text) for t in train for text in (t.prompt, t.signature_hint, t.reference_solution)],
+        max(12, ngram),
+    )

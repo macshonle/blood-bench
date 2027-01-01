@@ -57,15 +57,8 @@ uv run blood-bench preflight
 echo "=== [5/6] Run full CUDA + FLA test suite ==="
 uv run pytest -v
 
-echo "=== [6/6] Export verified train-only distillation pack ==="
-if [ -f "vendor/blood/SKILL.md" ]; then
-  uv run blood-bench export-distill \
-    --skill-path vendor/blood/SKILL.md \
-    --examples-dir vendor/blood/examples \
-    --out runs/blood_v0_0_28_distill.jsonl
-else
-  echo "WARN: vendor/blood/SKILL.md missing; stage pinned Blood skill + examples before training."
-fi
+echo "=== [6/6] Verify staged v3 training packs ==="
+uv run blood-bench check-overlap --pack runs/distill_v3_lang.jsonl --pack runs/distill_v3_mixed.jsonl
 
 cat <<'EOF'
 

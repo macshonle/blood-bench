@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from .families import task_family_id
+
 
 class Split(StrEnum):
     TRAIN = "train"
@@ -58,6 +60,10 @@ class Task:
     shadow_type_site: tuple[str, int | None, str, str] | None = None
     helper_probe: str = ""
     helper_probe_body: str = ""
+    family_id: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "family_id", task_family_id(self.id))
 
 
 @dataclass(frozen=True)

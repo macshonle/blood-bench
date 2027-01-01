@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from blood_bench.catalog import TASKS, TINY_ANCHOR, check_train_eval_overlap, get_tasks
+from blood_bench.catalog import TASKS, TINY_ANCHOR, check_train_eval_overlap, get_tasks, heldout_family_ids
 from blood_bench.opencode import (
     ModelTurn,
     OpenCodeWorkspace,
@@ -109,7 +109,7 @@ def test_export_distill_pack_excludes_eval(tmp_path: Path) -> None:
     out = tmp_path / "distill.jsonl"
 
     count = export_distill_pack(out, skill_path=skill, examples_dir=ex_dir)
-    train_ids = {t.id for t in get_tasks(split=Split.TRAIN)}
+    train_ids = {t.id for t in get_tasks(split=Split.TRAIN) if t.family_id not in heldout_family_ids()}
     eval_ids = {t.id for t in get_tasks(split=Split.EVAL)}
     rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
     assert count == len(rows)
@@ -118,6 +118,7 @@ def test_export_distill_pack_excludes_eval(tmp_path: Path) -> None:
     repair_rows = [r for r in rows if r["kind"] == "anti_rust_repair"]
     example_rows = [r for r in rows if r["kind"] == "example_program"]
     assert {r["id"] for r in task_rows} == train_ids
+    assert {r["family_id"] for r in rows}.isdisjoint(heldout_family_ids())
     assert len(repair_rows) == len(ANTI_RUST_REPAIRS)
     assert len(example_rows) == 1
     assert {r["id"] for r in rows}.isdisjoint(eval_ids)

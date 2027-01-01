@@ -143,11 +143,11 @@ def _encode_messages_and_target(
         raise ValueError("Training record must contain either 'target_completion' or 'messages'")
 
     if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
-        prompt_str = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        prompt_str = tokenizer.apply_chat_template(msgs, tools=rec.get("tools"), tokenize=False, add_generation_prompt=True)
         eos = getattr(tokenizer, "eos_token", "") or ""
         target_str = target_text + eos
     else:
-        prompt_str = render_dory_chat(msgs, enable_thinking=False, add_generation_prompt=True)
+        prompt_str = render_dory_chat(msgs, tools=rec.get("tools"), enable_thinking=False, add_generation_prompt=True)
         target_str = target_text + "<|im_end|>\n"
 
     prompt_ids = list(tokenizer.encode(prompt_str))
@@ -157,6 +157,8 @@ def _encode_messages_and_target(
     if not target_ids:
         raise ValueError("Target encoded to 0 tokens")
     if max_seq_len > 0 and len(prompt_ids) + len(target_ids) > max_seq_len:
+        if rec.get("tools"):
+            raise ValueError("Tool example exceeds rendered token budget")
         keep_target = max(32, max_seq_len - len(prompt_ids))
         if len(prompt_ids) + keep_target > max_seq_len:
             prompt_ids = prompt_ids[-(max_seq_len - keep_target) :]

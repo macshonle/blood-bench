@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import TINY_ANCHOR_OPENCODE
+from .families import task_family_id
 from .opencode import (
     OPENCODE_TOOLS,
     ModelTurn,
@@ -67,6 +68,10 @@ class PlanTask:
     reference_edits: tuple[tuple[str, str, str], ...]  # file, unique old text, replacement
     starter_failure: str  # diagnostic required before accepting the negative control
     hidden_tests: str  # appended to the existing test module in a clean grading workspace
+    family_id: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "family_id", task_family_id(self.id))
 
     @property
     def reference_files(self) -> tuple[tuple[str, str], ...]:

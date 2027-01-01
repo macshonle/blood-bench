@@ -10,7 +10,7 @@ import os
 import sys
 from pathlib import Path
 
-from .catalog import check_train_eval_overlap, get_tasks
+from .catalog import check_records_eval_overlap, check_train_eval_overlap, get_tasks, heldout_family_ids
 from .control_tasks import evaluate_control_task, get_control_tasks, verify_control_task
 from .opencode import chat_complete_tools, evaluate_task_opencode
 from .plan_tasks import evaluate_plan_task, get_plan_tasks, verify_plan_task
@@ -51,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ov = sub.add_parser("check-overlap", help="Verify zero n-token overlap between train and eval/confirm")
     p_ov.add_argument("--ngram", type=int, default=8)
+    p_ov.add_argument("--pack", type=Path, action="append", default=[],
+                      help="Scan every serialized text field and family ID in a training JSONL")
 
     p_ref = sub.add_parser(
         "verify-refs",
@@ -168,7 +170,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Disable OpenCode read/edit tool-call framing for --source-dir and --repair-log records",
     )
-    p_dist.add_argument("--out", type=Path, default=Path("runs/blood_v0_0_28_distill.jsonl"))
+    p_dist.add_argument("--blood-cmd", default="blood")
+    p_dist.add_argument("--out", type=Path, default=Path("runs/distill_custom.jsonl"))
 
     p_vctrl = sub.add_parser(
         "verify-control",
@@ -260,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Wave 1 adapter arm to capture or train",
     )
     p_tr.add_argument("--out", type=Path, required=True, help="Output .safetensors path (also writes .meta.json)")
-    p_tr.add_argument("--distill-path", type=Path, default=Path("runs/blood_v0_0_28_distill.jsonl"))
+    p_tr.add_argument("--distill-path", type=Path, default=Path("runs/distill_v3_lang.jsonl"))
     p_tr.add_argument("--skill-path", type=Path, default=_default_skill_path())
     p_tr.add_argument(
         "--teacher-cache",
@@ -329,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=["s0_snapshot", "s0", "o", "s0+o", "d", "s0+d", "o+d", "s0+o+d"],
     )
     p_ntr.add_argument("--out", type=Path, required=True)
-    p_ntr.add_argument("--distill-path", type=Path, default=Path("runs/blood_v0_0_28_distill.jsonl"))
+    p_ntr.add_argument("--distill-path", type=Path, default=Path("runs/distill_v3_lang.jsonl"))
     p_ntr.add_argument("--skill-path", type=Path, default=_default_skill_path())
     p_ntr.add_argument(
         "--teacher-cache",
@@ -389,12 +392,29 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "check-overlap":
+        from .runner import _distill_text
+
         collisions = check_train_eval_overlap(args.ngram)
+        heldout = heldout_family_ids()
+        packs = args.pack or [p for p in (Path("runs/distill_v3_lang.jsonl"), Path("runs/distill_v3_mixed.jsonl")) if p.is_file()]
+        for pack in packs:
+            rows = [json.loads(line) for line in pack.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if not rows:
+                parser.error(f"Empty pack {pack}")
+            for row in rows:
+                if row.get("split") != "train" or not row.get("family_id") or row["family_id"] in heldout:
+                    parser.error(f"Invalid split or held-out family in {pack}: {row.get('id')}")
+            collisions.extend(check_records_eval_overlap(
+                [(r["id"], _distill_text(r)) for r in rows], max(12, args.ngram)))
+            print(f"Checked {len(rows)} records in {pack}")
         if collisions:
             for tr, ev, span in collisions:
                 print(f"OVERLAP train={tr} heldout={ev}: {span}", file=sys.stderr)
             return 1
-        print(f"OK: zero {args.ngram}-token overlaps between train and eval/confirm splits.")
+        excluded = [t.id for t in get_tasks(Split.TRAIN) if t.family_id in heldout]
+        print(f"Quarantined catalog families: {', '.join(excluded)}")
+        print(f"OK: no literal or normalized hits in eligible training data against eval, confirm, Plan or Control "
+              f"({args.ngram} words for prompts, {max(12, args.ngram)} for artifacts).")
         return 0
 
     if args.command == "verify-refs":
@@ -491,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
             max_chunk_chars=args.max_chunk_chars,
             repair_logs=tuple(args.repair_log),
             include_repairs=not args.no_repairs,
+            blood_cmd=args.blood_cmd,
             include_opencode_style=not args.no_opencode_style,
         )
         digest = hashlib.sha256(args.out.read_bytes()).hexdigest()

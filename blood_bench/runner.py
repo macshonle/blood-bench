@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
@@ -11,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from dataclasses import dataclass, replace
@@ -742,14 +744,13 @@ def verify_anti_rust_repairs(blood_cmd: str = "blood", timeout_s: float = 30.0) 
 
 
 _TOPLEVEL_DECL_RE = re.compile(
-    r"^(?:@derive\b|pub\s+(?:fn|struct|enum|type|service|effect|const)\b|"
-    r"(?:fn|struct|enum|type|service|effect|const|test)\b)"
+    r"^(?:(?:pub|priv)\s+)?(?:fn|struct|enum|type|service|effect|const|test|layer|verify)\b"
 )
 _SKIP_SOURCE_DIRS = frozenset({".git", ".blood_store", ".opencode", "target", "__pycache__", "node_modules"})
 
 
 def _chunk_blood_source(code: str, *, max_chunk_chars: int = 3200) -> list[str]:
-    """Split a `.blood` source file at top-level declaration boundaries, preserving headers."""
+    """Split only between declarations. Never cut a declaration to meet a character budget."""
     text = code.strip()
     if not text:
         return []
@@ -757,115 +758,55 @@ def _chunk_blood_source(code: str, *, max_chunk_chars: int = 3200) -> list[str]:
         return [text]
 
     lines = text.splitlines()
-    header_lines: list[str] = []
-    blocks: list[list[str]] = []
-    current: list[str] = []
-    in_header = True
+    starts: list[int] = []
+    pending: int | None = None
+    for i, line in enumerate(lines):
+        if line.startswith(("///", "@")) and pending is None:
+            pending = i
+        if _TOPLEVEL_DECL_RE.match(line):
+            starts.append(i if pending is None else pending)
+            pending = None
+    if not starts:
+        return [text]
 
-    for ln in lines:
-        stripped = ln.strip()
-        if in_header and (
-            not stripped
-            or stripped.startswith("//")
-            or stripped.startswith("namespace ")
-            or stripped.startswith("use ")
-            or stripped.startswith("import ")
-        ):
-            header_lines.append(ln)
-            continue
-        in_header = False
-        if _TOPLEVEL_DECL_RE.match(ln) and current:
-            blocks.append(current)
-            current = [ln]
-        else:
-            current.append(ln)
-    if current:
-        blocks.append(current)
-
-    header = "\n".join(header_lines).strip()
-    prefix = (header + "\n\n") if header else ""
-    budget = max(400, max_chunk_chars - len(prefix))
-
+    header = "\n".join(lines[: starts[0]]).strip()
+    prefix = header + "\n\n" if header else ""
     chunks: list[str] = []
-    buf: list[str] = []
-    buf_len = 0
-
-    def _flush() -> None:
-        nonlocal buf, buf_len
-        if buf:
-            body = "\n".join(buf).strip()
-            if body:
-                chunks.append((prefix + body).strip())
-            buf = []
-            buf_len = 0
-
-    for blk in blocks:
-        blk_text = "\n".join(blk).strip()
-        if not blk_text:
-            continue
-        if len(blk_text) > budget:
-            _flush()
-            sub_lines: list[str] = []
-            sub_len = 0
-            for ln in blk:
-                add_len = len(ln) + (1 if sub_lines else 0)
-                if sub_lines and sub_len + add_len > budget:
-                    chunks.append((prefix + "\n".join(sub_lines)).strip())
-                    sub_lines = [ln]
-                    sub_len = len(ln)
-                else:
-                    sub_lines.append(ln)
-                    sub_len += add_len
-            if sub_lines:
-                chunks.append((prefix + "\n".join(sub_lines)).strip())
-            continue
-        add_len = len(blk_text) + (2 if buf else 0)
-        if buf and buf_len + add_len > budget:
-            _flush()
-        if buf:
-            buf.append("")
-            buf_len += 1
-        buf.extend(blk)
-        buf_len += len(blk_text) + (1 if buf_len else 0)
-    _flush()
-    return chunks or [text]
+    block = ""
+    for start, end in zip(starts, starts[1:] + [len(lines)]):
+        declaration = "\n".join(lines[start:end]).strip()
+        candidate = f"{block}\n\n{declaration}" if block else declaration
+        if block and len(prefix + candidate) > max_chunk_chars:
+            chunks.append(prefix + block)
+            block = declaration
+        else:
+            block = candidate
+    chunks.append(prefix + block)
+    return chunks
 
 
 def _extract_first_fn_span(code: str) -> tuple[str, str, str] | None:
-    """Return `(fn_name, full_fn_source, stubbed_fn_source)` for the first non-trivial fn in `code`."""
-    pattern = re.compile(r"^[ \t]*(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)[^{]*\{", re.MULTILINE)
-    for match in pattern.finditer(code):
-        fn_name = match.group(1)
-        idx = match.end()
-        depth = 1
-        in_str = False
-        escape = False
-        while idx < len(code) and depth > 0:
-            ch = code[idx]
-            if in_str:
-                if escape:
-                    escape = False
-                elif ch == "\\":
-                    escape = True
-                elif ch == '"':
-                    in_str = False
+    """Find a complete module-level function, skipping braced effect rows."""
+    # Keep byte offsets stable while ignoring braces in strings and comments.
+    masked = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*', lambda m: " " * len(m[0]), code)
+    pattern = re.compile(r"^(?:(?:pub|priv)\s+)?fn\s+([\w.]+)\s*(?:<[^>\n]*>)?\(", re.M)
+    for match in pattern.finditer(masked):
+        fn_name = match[1]
+        depth = 0
+        body = None
+        for brace in re.finditer(r"[{}]", masked[match.end() :]):
+            i = match.end() + brace.start()
+            if brace[0] == "{":
+                if depth == 0 and not re.search(r"\b(?:needs|fails)\s*$", masked[match.start() : i]):
+                    body = i
+                depth += 1
             else:
-                if ch == '"':
-                    in_str = True
-                elif ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-            idx += 1
-        if depth != 0:
-            continue
-        full_fn = code[match.start() : idx]
-        body = code[match.end() : idx - 1].strip()
-        if len(body) < 12:
-            continue
-        header = code[match.start() : match.end()]
-        stub_fn = f"{header}\n    // TODO: implement {fn_name}\n}}"
-        return fn_name, full_fn, stub_fn
+                depth -= 1
+                if depth == 0 and body is not None:
+                    if len(code[body + 1 : i].strip()) >= 12:
+                        header = code[match.start() : body + 1]
+                        return fn_name, code[match.start() : i + 1], f"{header}\n    // TODO: implement {fn_name}\n}}"
+                    break
     return None
 
 
@@ -879,8 +820,159 @@ def _format_tool_call_xml(name: str, args: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
-def _format_numbered_read(text: str) -> str:
-    return "\n".join(f"{i:4d}: {ln}" for i, ln in enumerate(text.splitlines(), start=1))
+def _corpus_manifest(source_file: str) -> str:
+    ffi = ", ffi: Ffi {}" if source_file in {"byte_keys.blood", "filter.blood"} else ""
+    return 'Package { name: "corpus_item"' + ffi + " }\n"
+
+
+def _distill_edit(
+    row: dict, draft: str, old: str, new: str, request: str, full_context: str,
+) -> dict:
+    """Use the same structured read history, Build tool definitions and edit schema as serving."""
+    from .catalog import TINY_ANCHOR_OPENCODE
+    from .opencode import OPENCODE_TOOLS, OpenCodeWorkspace
+
+    read_args = {"path": "main.blood"}
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = OpenCodeWorkspace(Path(tmp), files={"main.blood": draft.rstrip() + "\n"})
+        ok, lines = ws.dispatch("read", read_args)
+        if not ok:
+            raise RuntimeError(f"Cannot read {row['id']}: {lines}")
+    history = [
+        {"role": "user", "content": request},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "read_1", "type": "function", "function": {"name": "read", "arguments": json.dumps(read_args)}}
+        ]},
+        {"role": "tool", "name": "read", "tool_call_id": "read_1", "content": lines},
+    ]
+    instruction = "Edit main.blood in the Blood v0.0.28 workspace. Emit one exact `edit` tool call."
+    return {
+        **row,
+        "id": "opencode-" + row["id"],
+        "kind": "opencode_source_edit" if row["kind"] == "source_chunk" else "opencode_compiler_repair",
+        "mask_prior_assistant_turns": True,
+        "teacher_messages": [{"role": "system", "content": instruction + "\n\n" + full_context}, *history],
+        "student_messages": [{"role": "system", "content": TINY_ANCHOR_OPENCODE + "\n\n" + instruction}, *history],
+        "tools": OPENCODE_TOOLS,
+        "target_completion": _format_tool_call_xml(
+            "edit", {"path": "main.blood", "oldString": old, "newString": new}
+        ),
+    }
+
+
+def _check_distill_row(row: dict, compiler: tuple[str, ...]) -> None:
+    """Check the exact serialized code or replay the serialized read → edit before checking."""
+    from .dory_server import parse_dory_tool_calls
+    from .opencode import OPENCODE_TOOLS, OpenCodeWorkspace
+
+    target = row["target_completion"]
+    with tempfile.TemporaryDirectory(prefix="blood_export_") as tmp:
+        root = Path(tmp)
+        (root / "package.blood").write_text(row["manifest"], encoding="utf-8")
+        if row["kind"].startswith("opencode_"):
+            text, calls, thinking = parse_dory_tool_calls(target, OPENCODE_TOOLS)
+            if text or thinking or len(calls) != 1 or calls[0]["function"]["name"] != "edit":
+                raise ValueError(f"Invalid edit target for {row['id']}")
+            arguments = json.loads(calls[0]["function"]["arguments"])
+            if set(arguments) != {"path", "oldString", "newString"} or arguments["path"] != "main.blood":
+                raise ValueError(f"Invalid edit arguments for {row['id']}")
+            read_output = row["student_messages"][-1]["content"]
+            draft = re.sub(r"^\d+: ", "", read_output, flags=re.M)
+            ws = OpenCodeWorkspace(root, files={"main.blood": draft + "\n"})
+            if ws.dispatch("read", {"path": "main.blood"}) != (True, read_output):
+                raise ValueError(f"Incomplete read for {row['id']}")
+            ok, detail = ws.dispatch("edit", arguments)
+            if not ok:
+                raise ValueError(f"Cannot replay {row['id']}: {detail}")
+            source = ws.read_main_code()
+        else:
+            source = extract_blood_code(target) + "\n"
+            (root / "main.blood").write_text(source, encoding="utf-8")
+        if hashlib.sha256(source.encode()).hexdigest() != row["fixed_sha256"]:
+            raise ValueError(f"Unexpected reconstructed source for {row['id']}")
+        result = run_cmd((*compiler, "--db", ".blood_store", "check"), cwd=root)
+        if not result.ok:
+            detail = (result.stderr or result.stdout).strip()[:500]
+            raise RuntimeError(f"Rejected export {row['id']}: {detail}")
+
+
+def _distill_text(value: object) -> str:
+    """Extract message text and tool fields without escaped JSON line breaks."""
+    if isinstance(value, dict):
+        return "\n".join(_distill_text(v) for v in value.values())
+    if isinstance(value, list):
+        return "\n".join(_distill_text(v) for v in value)
+    return str(value)
+
+
+def _require_clean(records: list[tuple[str, str]]) -> None:
+    hits = check_records_eval_overlap(records, ngram=12)
+    if hits:
+        raise RuntimeError(f"Refusing to export distill pack with held-out overlap: {hits[:3]}")
+
+
+def _distill_compiler(blood_cmd: str) -> tuple[str, ...]:
+    outcome = preflight(blood_cmd)
+    if not check_pinned_blood_version(outcome):
+        raise RuntimeError(f"Distill export requires Blood v0.0.28 (#43475fb3): {outcome.stdout or outcome.stderr}")
+    return parse_blood_cmd(blood_cmd)
+
+
+def _mutation_repair(
+    source_row: dict, mutation: tuple[str, str], compiler: tuple[str, ...], full_context: str,
+) -> tuple[dict, dict]:
+    """Generate direct and surgical versions of a real rejected compiler repair."""
+    fixed = extract_blood_code(source_row["target_completion"])
+    old, new = mutation
+    if fixed.count(old) != 1 or old == new:
+        raise ValueError(f"Mutation must select one unique span in {source_row['id']}")
+    draft = fixed.replace(old, new)
+    with tempfile.TemporaryDirectory(prefix="blood_mutation_") as tmp:
+        root = Path(tmp)
+        _prepare_package(root, draft + "\n")
+        (root / "package.blood").write_text(source_row["manifest"], encoding="utf-8")
+        check = run_cmd((*compiler, "--db", ".blood_store", "check"), cwd=root)
+        diagnostic = (check.stderr + "\n" + check.stdout).strip()
+        rejected = re.search(r"^\[\w+\] rejected (\w+):", diagnostic, re.M)
+        if (check.returncode != 1 or not rejected or "main.blood" not in diagnostic
+                or rejected[1] in {"internal_error", "store_error"}):
+            raise RuntimeError(f"Expected a compiler rejection for {source_row['id']}: {diagnostic[:200]}")
+        # Exclude host-dependent cache warnings and user paths before the diagnostic.
+        diagnostic = diagnostic[rejected.start() :]
+        tests = run_cmd((*compiler, "--db", ".blood_store", "test"), cwd=root)
+        if tests.returncode not in (1, 2):
+            raise RuntimeError(f"Expected test refusal for {source_row['id']}")
+        (root / "main.blood").write_text(fixed + "\n", encoding="utf-8")
+        passed = run_cmd((*compiler, "--db", ".blood_store", "test"), cwd=root)
+        if not passed.ok or not re.search(r"\bpassed=[1-9]\d* failed=0 skipped=0 refused=0", passed.stdout + passed.stderr):
+            raise RuntimeError(f"Expected passing tests for {source_row['id']}")
+    body = [
+        {"role": "user", "content": "Fix main.blood. Return the complete corrected module with tests preserved."},
+        {"role": "assistant", "content": f"```blood\n{draft}\n```"},
+        {"role": "user", "content": "blood check (exit 1)\n" + diagnostic},
+    ]
+    direct = {
+        **source_row,
+        "id": "fix-" + Path(source_row["source_file"]).stem,
+        "kind": "compiler_repair",
+        "mask_prior_assistant_turns": True,
+        "diagnostic_code": rejected[1],
+        "teacher_messages": [source_row["teacher_messages"][0], *body],
+        "student_messages": [source_row["student_messages"][0], *body],
+    }
+
+    # Grow a line-sized patch until the bad span is unique in the draft.
+    left, right = fixed.split(old)
+    before = left.rsplit("\n", 1)[-1]
+    after = right.split("\n", 1)[0]
+    broken_line, fixed_line = before + new + after, before + old + after
+    if draft.count(broken_line) != 1:
+        broken_line, fixed_line = draft, fixed
+    edit = _distill_edit(
+        direct, draft, broken_line, fixed_line,
+        "Repair main.blood, preserving tests. blood check (exit 1)\n" + diagnostic, full_context,
+    )
+    return direct, edit
 
 
 def export_distill_pack(
@@ -895,347 +987,177 @@ def export_distill_pack(
     repair_logs: tuple[Path, ...] = (),
     include_repairs: bool = True,
     include_opencode_style: bool = True,
+    blood_cmd: str = "blood",
+    mutations_path: Path | None = None,
 ) -> int:
-    """Export a zero-leakage distillation JSONL pack (SKILL.md + train split only).
+    """Export train-only rows after checking full prompts, targets and replayed workspaces."""
+    from .catalog import heldout_family_ids
+    from .families import quarantined_parent, source_family_id
 
-    Each JSONL record pairs `teacher_messages` (FULL_SKILL system prompt) with
-    `student_messages` (TINY_ANCHOR system prompt) and the verified Blood v0.0.28
-    target completion, ready for Dory S0 / S_offset (O) / OD_KL distillation.
+    heldout = heldout_family_ids()
 
-    When `source_dirs` are supplied, `.blood` files are recursively discovered,
-    chunked at top-level declaration boundaries (`max_chunk_chars`), and exported
-    both as direct Blood code records and (when `include_opencode_style=True`) as
-    realistic OpenCode `read` -> `edit` tool-call records. Any external source
-    chunk that collides on 12-gram overlap with `eval`/`confirm` is dropped.
-
-    When `repair_logs` (from `blood-bench run --split train`) are supplied, failed
-    attempts with real Blood compiler diagnostics are converted into masked
-    multi-turn repair records (`mask_prior_assistant_turns=True`) so the initial
-    mistake is conditioned on but excluded from the loss.
-    """
     collisions = check_train_eval_overlap(ngram=8)
     if collisions:
         raise RuntimeError(f"Refusing to export distill pack with train/eval overlap: {collisions[:3]}")
-
-    skill_text = skill_path.read_text(encoding="utf-8").strip()
-    extra_blocks = [
-        p.read_text(encoding="utf-8").strip()
-        for p in extra_docs
-        if p.exists()
-    ]
-    full_context = "\n\n".join([skill_text, *extra_blocks])
+    docs = [(p.name, p.read_text(encoding="utf-8").strip()) for p in (skill_path, *extra_docs)]
+    _require_clean(docs)
+    full_context = "\n\n".join(text for _, text in docs)
     teacher_sys = (
         "You are writing valid, self-contained Blood code. Follow the Blood "
         "language skill below carefully and reply with a single ```blood code block.\n\n"
         + full_context
     )
-    opencode_teacher_sys = (
-        "You are a coding agent editing a Blood v0.0.28 repository with OpenCode tools "
-        "(`read`, `edit`, `shell`). Use exact `oldString`/`newString` patches and follow "
-        "the Blood language skill below carefully.\n\n" + full_context
-    )
-    opencode_student_sys = (
-        TINY_ANCHOR
-        + "\nYou are editing a Blood v0.0.28 repository with OpenCode tools (`read`, `edit`, `shell`). "
-        "Emit exact `edit` tool calls to fix or implement the requested Blood code."
-    )
+    records: list[dict] = []
 
-    train_tasks = get_tasks(split=Split.TRAIN)
-    train_by_id = {t.id: t for t in train_tasks}
-    eval_ids = {t.id for t in (*get_tasks(split=Split.EVAL), *get_tasks(split=Split.CONFIRM))}
+    def direct(
+        rid: str, kind: str, family: str, family_id: str, prompt: str, code: str, *,
+        source_file: str = "", history: list[dict] | None = None,
+    ) -> dict:
+        body = [{"role": "user", "content": prompt}, *(history or [])]
+        source = code.strip()
+        row = {
+            "id": rid, "kind": kind, "split": Split.TRAIN.value, "family": family, "family_id": family_id,
+            "mask_prior_assistant_turns": bool(history),
+            "teacher_messages": [{"role": "system", "content": teacher_sys}, *body],
+            "student_messages": [{"role": "system", "content": TINY_ANCHOR}, *body],
+            "target_completion": f"```blood\n{source}\n```",
+            "manifest": _corpus_manifest(source_file),
+            "fixed_sha256": hashlib.sha256((source + "\n").encode()).hexdigest(),
+        }
+        if source_file:
+            row["source_file"] = source_file
+        records.append(row)
+        return row
 
-    records: list[dict[str, object]] = []
-    for task in train_tasks:
-        if not task.reference_solution.strip():
-            continue
-        teacher_msgs = build_messages(task, ContextMode.FULL_SKILL, skill_text=full_context)
-        student_msgs = build_messages(task, ContextMode.TINY_ANCHOR)
-        records.append(
-            {
-                "id": task.id,
-                "kind": "train_task",
-                "split": task.split.value,
-                "family": task.family.value,
-                "mask_prior_assistant_turns": False,
-                "teacher_messages": teacher_msgs,
-                "student_messages": student_msgs,
-                "target_completion": f"```blood\n{task.reference_solution.strip()}\n```",
-            }
-        )
+    train_by_id = {t.id: t for t in get_tasks(split=Split.TRAIN) if t.family_id not in heldout}
+    for task in train_by_id.values():
+        if task.reference_solution.strip():
+            prompt = build_messages(task, ContextMode.TINY_ANCHOR)[1]["content"]
+            direct(task.id, "train_task", task.family.value, task.family_id, prompt, task.reference_solution)
 
     if include_repairs:
         for rid, instr, broken, fixed in ANTI_RUST_REPAIRS:
-            user_msg = f"{instr}\n\nBroken code:\n```blood\n{broken}\n```"
-            records.append(
-                {
-                    "id": rid,
-                    "kind": "anti_rust_repair",
-                    "split": Split.TRAIN.value,
-                    "family": "syntax_repair",
-                    "mask_prior_assistant_turns": False,
-                    "teacher_messages": [
-                        {"role": "system", "content": teacher_sys},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    "student_messages": [
-                        {"role": "system", "content": TINY_ANCHOR},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    "target_completion": f"```blood\n{fixed}\n```",
-                }
-            )
+            prompt = f"{instr}\n\nBroken code:\n```blood\n{broken}\n```"
+            direct(rid, "anti_rust_repair", "syntax_repair", rid, prompt, fixed)
 
     for log_path in repair_logs:
         for line in log_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
-            row = json.loads(line)
-            task_id = str(row.get("task_id", ""))
-            row_split = str(row.get("split", ""))
-            if task_id in eval_ids or row_split in (Split.EVAL.value, Split.CONFIRM.value):
-                raise RuntimeError(
-                    f"Refusing to import held-out task `{task_id}` from repair log {log_path}"
-                )
-            task = train_by_id.get(task_id)
-            if task is None:
-                raise RuntimeError(
-                    f"Repair log {log_path} references unknown non-train task `{task_id}`"
-                )
-            attempts = row.get("attempts", [])
-            passing_code = next(
-                (
-                    str(a.get("extracted_code", "")).strip()
-                    for a in attempts
-                    if a.get("grade", {}).get("check_ok")
-                    and a.get("grade", {}).get("test_ok")
-                    and a.get("grade", {}).get("negative_rejects_ok")
-                ),
-                "",
-            )
-            verified_fix = passing_code or task.reference_solution.strip()
-            if not verified_fix:
-                continue
-            for idx, att in enumerate(attempts, start=1):
-                grade = att.get("grade", {})
-                att_passed = bool(
-                    grade.get("check_ok")
-                    and grade.get("test_ok")
-                    and grade.get("negative_rejects_ok")
-                )
-                if att_passed:
+            run = json.loads(line)
+            task_id = run.get("task_id", "")
+            if task_id not in train_by_id or run.get("split") != Split.TRAIN.value:
+                raise RuntimeError(f"Refusing to import held-out task `{task_id}` from repair log {log_path}")
+            task = train_by_id[task_id]
+            for idx, attempt in enumerate(run.get("attempts", []), 1):
+                grade = attempt.get("grade", {})
+                if (grade.get("check_ok") and grade.get("test_ok")
+                        and grade.get("negative_rejects_ok") is not False and grade.get("interface_ok") is not False):
                     continue
-                broken_code = str(att.get("extracted_code", "")).strip()
-                diag = str(grade.get("diagnostic", "")).strip()
-                if not broken_code or not diag:
+                broken = str(attempt.get("extracted_code") or "").strip()
+                diagnostic = str(grade.get("diagnostic") or "").strip()
+                # A model-reported success is not evidence of a correct repair.
+                fixed = task.reference_solution.strip()
+                if not fixed or not broken or not diagnostic or broken == fixed:
                     continue
-                teacher_msgs = build_messages(
-                    task,
-                    ContextMode.FULL_SKILL,
-                    skill_text=full_context,
-                    prior_code=broken_code,
-                    prior_diagnostic=diag,
+                messages = build_messages(
+                    task, ContextMode.TINY_ANCHOR, prior_code=broken, prior_diagnostic=diagnostic,
                 )
-                student_msgs = build_messages(
-                    task,
-                    ContextMode.TINY_ANCHOR,
-                    prior_code=broken_code,
-                    prior_diagnostic=diag,
+                row = direct(
+                    f"repair-log-{task.id}-a{idx}", "compiler_repair", task.family.value,
+                    task.family_id, messages[1]["content"], fixed, history=messages[2:],
                 )
-                records.append(
-                    {
-                        "id": f"repair-log-{task.id}-a{idx}",
-                        "kind": "compiler_repair",
-                        "split": Split.TRAIN.value,
-                        "family": task.family.value,
-                        "source_model": str(row.get("model", "")),
-                        "mask_prior_assistant_turns": True,
-                        "teacher_messages": teacher_msgs,
-                        "student_messages": student_msgs,
-                        "target_completion": f"```blood\n{verified_fix}\n```",
-                    }
-                )
+                row["source_model"] = str(run.get("model", ""))
                 if include_opencode_style:
-                    oc_user = (
-                        f"Fix `main.blood` for task `{task.title}` so `blood check` and `blood test` pass.\n\n"
-                        f"{task.prompt}\n\nRequired public interface:\n```blood\n{task.signature_hint}\n```"
-                    )
-                    prior_read = _format_tool_call_xml("read", {"path": "main.blood"})
-                    read_out = (
-                        "Tool `read` output:\n"
-                        + _format_numbered_read(broken_code)
-                        + "\n\nTool `shell` (`blood check`) output (exit 1):\n"
-                        + diag
-                    )
-                    fix_edit = _format_tool_call_xml(
-                        "edit",
-                        {"path": "main.blood", "oldString": broken_code, "newString": verified_fix},
-                    )
-                    records.append(
-                        {
-                            "id": f"opencode-repair-{task.id}-a{idx}",
-                            "kind": "opencode_compiler_repair",
-                            "split": Split.TRAIN.value,
-                            "family": task.family.value,
-                            "source_model": str(row.get("model", "")),
-                            "mask_prior_assistant_turns": True,
-                            "teacher_messages": [
-                                {"role": "system", "content": opencode_teacher_sys},
-                                {"role": "user", "content": oc_user},
-                                {"role": "assistant", "content": prior_read},
-                                {"role": "user", "content": read_out},
-                            ],
-                            "student_messages": [
-                                {"role": "system", "content": opencode_student_sys},
-                                {"role": "user", "content": oc_user},
-                                {"role": "assistant", "content": prior_read},
-                                {"role": "user", "content": read_out},
-                            ],
-                            "target_completion": fix_edit,
-                        }
-                    )
+                    records.append(_distill_edit(
+                        row, broken, broken, fixed, messages[1]["content"] + "\n\n" + diagnostic, full_context,
+                    ))
 
-    if examples_dir is not None and examples_dir.is_dir():
-        for ex_path in sorted(examples_dir.glob("*.blood")):
-            body = ex_path.read_text(encoding="utf-8").strip()
-            if not body or (max_example_chars > 0 and len(body) > max_example_chars):
+    if examples_dir is not None:
+        for path in sorted(examples_dir.glob("*.blood")):
+            code = path.read_text(encoding="utf-8").strip()
+            if (not code or (max_example_chars > 0 and len(code) > max_example_chars)
+                    or source_family_id(path.name) in heldout or quarantined_parent(path.name, code)):
                 continue
-            sigs = [ln.strip() for ln in body.splitlines() if ln.strip().startswith(("pub fn ", "pub struct ", "pub enum ", "pub type ", "pub service "))]
-            sig_hint = "\n".join(sigs[:8])
-            user_msg = (
-                f"Write a concise, idiomatic Blood v0.0.28 program (`{ex_path.name}`) "
-                "implementing these declarations:\n```blood\n" + sig_hint + "\n```"
-                if sig_hint
-                else f"Write a concise, idiomatic Blood v0.0.28 example (`{ex_path.name}`)."
-            )
-            records.append(
-                {
-                    "id": f"example-{ex_path.stem}",
-                    "kind": "example_program",
-                    "split": Split.TRAIN.value,
-                    "family": "bundled_example",
-                    "mask_prior_assistant_turns": False,
-                    "teacher_messages": [
-                        {"role": "system", "content": teacher_sys},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    "student_messages": [
-                        {"role": "system", "content": TINY_ANCHOR},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    "target_completion": f"```blood\n{body}\n```",
-                }
-            )
+            declarations = "\n".join(line for line in code.splitlines() if line.startswith("pub "))
+            prompt = f"Write an idiomatic Blood v0.0.28 example (`{path.name}`).\n{declarations}"
+            direct(f"example-{path.stem}", "example_program", "bundled_example",
+                   source_family_id(path.name), prompt, code, source_file=path.name)
 
-    # Verify zero n-gram leakage across core records (hard-fail if train/repair/example collides).
-    check_blobs = [
-        (
-            str(r["id"]),
-            " ".join(str(m.get("content", "")) for m in r["student_messages"][1:])  # type: ignore[index]
-            + " "
-            + str(r["target_completion"]),
-        )
-        for r in records
-    ]
-    rec_collisions = check_records_eval_overlap(check_blobs, ngram=12)
-    if rec_collisions:
-        raise RuntimeError(
-            f"Refusing to export distill pack with record/eval overlap: {rec_collisions[:3]}"
-        )
+    compiler = _distill_compiler(blood_cmd)
+    mutations: dict[str, tuple[str, str]] = {}
+    if mutations_path is not None:
+        for line in mutations_path.read_text(encoding="utf-8").splitlines():
+            stem, good, bad = line.split("|")
+            if stem in mutations:
+                raise ValueError(f"Duplicate mutation for {stem}")
+            mutations[stem] = good, bad.replace("\\n", "\n")
 
-    # External Blood source directories (e.g. Blood stdlib, Ryu float printer, full examples tree):
-    # chunk at top-level declaration boundaries and defensively drop any chunk colliding with eval/confirm.
-    seen_source_paths: set[Path] = set()
-    for src_root in source_dirs:
-        if not src_root.is_dir():
-            continue
-        for src_path in sorted(src_root.rglob("*.blood")):
-            if any(part in _SKIP_SOURCE_DIRS or part.startswith(".") for part in src_path.relative_to(src_root).parts):
+    seen: set[Path] = set()
+    repairs = []
+    for root in source_dirs:
+        if not root.is_dir():
+            raise FileNotFoundError(root)
+        for path in sorted(root.rglob("*.blood")):
+            rel = path.relative_to(root)
+            if any(part in _SKIP_SOURCE_DIRS or part.startswith(".") for part in rel.parts):
                 continue
-            resolved = src_path.resolve()
-            if resolved in seen_source_paths:
+            if path.resolve() in seen:
                 continue
-            seen_source_paths.add(resolved)
-            raw_code = src_path.read_text(encoding="utf-8", errors="replace").strip()
-            if not raw_code:
+            seen.add(path.resolve())
+            name = rel.as_posix()
+            code = path.read_text(encoding="utf-8").strip()
+            mutation = mutations.pop(path.stem, None)
+            # Screen the whole parent before any derivatives, including mutations.
+            if (not code or source_family_id(name) in heldout or quarantined_parent(name, code)
+                    or check_records_eval_overlap([(name, code)])):
                 continue
-            rel_name = src_path.relative_to(src_root).as_posix()
-            slug = re.sub(r"[^A-Za-z0-9]+", "-", rel_name.removesuffix(".blood")).strip("-").lower()
-            chunks = _chunk_blood_source(raw_code, max_chunk_chars=max_chunk_chars)
-            for c_idx, chunk in enumerate(chunks, start=1):
-                cid = f"src-{slug}-c{c_idx}" if len(chunks) > 1 else f"src-{slug}"
-                if check_records_eval_overlap([(cid, chunk)], ngram=12):
-                    continue
-                sigs = [
-                    ln.strip()
-                    for ln in chunk.splitlines()
-                    if _TOPLEVEL_DECL_RE.match(ln.strip())
-                ]
-                sig_hint = "\n".join(sigs[:10])
-                user_msg = (
-                    f"Implement the following Blood v0.0.28 module chunk from `{rel_name}` "
-                    f"(part {c_idx}/{len(chunks)}):\n```blood\n{sig_hint}\n```"
-                    if sig_hint
-                    else f"Write idiomatic Blood v0.0.28 code for `{rel_name}` (part {c_idx}/{len(chunks)})."
+            chunks = _chunk_blood_source(code, max_chunk_chars=max_chunk_chars)
+            if mutation and len(chunks) != 1:
+                raise ValueError(f"Mutation requires a standalone parent: {name}")
+            slug = re.sub(r"[^A-Za-z0-9]+", "-", name.removesuffix(".blood")).strip("-").lower()
+            for i, chunk in enumerate(chunks, 1):
+                rid = f"src-{slug}-c{i}" if len(chunks) > 1 else f"src-{slug}"
+                signatures = [line for line in chunk.splitlines() if _TOPLEVEL_DECL_RE.match(line)]
+                prompt = (
+                    f"Implement the following Blood v0.0.28 module from `{name}` (part {i}/{len(chunks)}):\n"
+                    "```blood\n" + "\n".join(signatures[:10]) + "\n```"
                 )
-                records.append(
-                    {
-                        "id": cid,
-                        "kind": "source_chunk",
-                        "split": Split.TRAIN.value,
-                        "family": "real_blood_source",
-                        "source_file": rel_name,
-                        "mask_prior_assistant_turns": False,
-                        "teacher_messages": [
-                            {"role": "system", "content": teacher_sys},
-                            {"role": "user", "content": user_msg},
-                        ],
-                        "student_messages": [
-                            {"role": "system", "content": TINY_ANCHOR},
-                            {"role": "user", "content": user_msg},
-                        ],
-                        "target_completion": f"```blood\n{chunk}\n```",
-                    }
-                )
-                if include_opencode_style:
-                    span = _extract_first_fn_span(chunk)
-                    if span is not None:
-                        fn_name, full_fn, stub_fn = span
-                        stubbed_file = chunk.replace(full_fn, stub_fn, 1)
-                        oc_user = (
-                            f"Implement `{fn_name}` in `{rel_name}` so the module compiles cleanly with `blood check`."
-                        )
-                        read_call = _format_tool_call_xml("read", {"path": rel_name})
-                        read_resp = f"Tool `read` output for `{rel_name}`:\n{_format_numbered_read(stubbed_file)}"
-                        edit_call = _format_tool_call_xml(
-                            "edit",
-                            {"path": rel_name, "oldString": stub_fn, "newString": full_fn},
-                        )
-                        records.append(
-                            {
-                                "id": f"opencode-{cid}-{fn_name}",
-                                "kind": "opencode_source_edit",
-                                "split": Split.TRAIN.value,
-                                "family": "real_blood_source",
-                                "source_file": rel_name,
-                                "mask_prior_assistant_turns": True,
-                                "teacher_messages": [
-                                    {"role": "system", "content": opencode_teacher_sys},
-                                    {"role": "user", "content": oc_user},
-                                    {"role": "assistant", "content": read_call},
-                                    {"role": "user", "content": read_resp},
-                                ],
-                                "student_messages": [
-                                    {"role": "system", "content": opencode_student_sys},
-                                    {"role": "user", "content": oc_user},
-                                    {"role": "assistant", "content": read_call},
-                                    {"role": "user", "content": read_resp},
-                                ],
-                                "target_completion": edit_call,
-                            }
-                        )
+                row = direct(rid, "source_chunk", "real_blood_source", source_family_id(name),
+                             prompt, chunk, source_file=name)
+                if include_opencode_style and (span := _extract_first_fn_span(chunk)):
+                    fn, full, stub = span
+                    records.append(_distill_edit(
+                        row, chunk.replace(full, stub, 1), stub, full,
+                        f"Implement `{fn}` in `main.blood` so the module passes `blood check`.", full_context,
+                    ))
+                if mutation:
+                    repairs.append((row, mutation))
+    if mutations:
+        raise ValueError(f"Mutation parents not found: {sorted(mutations)}")
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for fixed, edit in pool.map(lambda pair: _mutation_repair(*pair, compiler, full_context), repairs):
+            records.append(fixed)
+            if include_opencode_style:
+                records.append(edit)
+        if len({r["id"] for r in records}) != len(records):
+            raise ValueError("Duplicate record IDs in distillation pack")
+        _require_clean([
+            (row["id"], _distill_text(field))
+            for row in records
+            for field in [*row["student_messages"], *row["teacher_messages"],
+                          row.get("tools", []), row["target_completion"]]
+        ])
+        # Validate the output of serialization, then promote only a complete verified file.
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=out_path.parent) as tmp:
+            pending = Path(tmp) / "pack.jsonl"
+            with pending.open("w", encoding="utf-8", newline="\n") as stream:
+                for row in records:
+                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+            with pending.open(encoding="utf-8") as stream:
+                for _ in pool.map(lambda line: _check_distill_row(json.loads(line), compiler), stream):
+                    pass
+            pending.replace(out_path)
     return len(records)
