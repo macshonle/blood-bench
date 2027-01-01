@@ -13,6 +13,7 @@ from pathlib import Path
 from .catalog import check_train_eval_overlap, get_tasks
 from .control_tasks import evaluate_control_task, get_control_tasks, verify_control_task
 from .opencode import chat_complete_tools, evaluate_task_opencode
+from .plan_tasks import evaluate_plan_task, get_plan_tasks, verify_plan_task
 from .runner import (
     PINNED_BLOOD_VERSION,
     chat_complete_rich,
@@ -189,6 +190,36 @@ def main(argv: list[str] | None = None) -> int:
     p_rctrl.add_argument("--timeout-s", type=float, default=120.0)
     p_rctrl.add_argument("--api-key-env", default="")
     p_rctrl.add_argument("--out", type=Path, default=None)
+
+    p_vplan = sub.add_parser(
+        "verify-plan",
+        help="Verify the 8-task multi-file OpenCode Plan-mode suite (4 Blood + 4 Rust/Python)",
+    )
+    p_vplan.add_argument("--domain", choices=["blood", "control"], default=None)
+    p_vplan.add_argument("--lang", choices=["blood", "rust", "python"], default=None)
+
+    p_rplan = sub.add_parser(
+        "run-plan",
+        help="Evaluate an endpoint on the 8-task deterministic read-only OpenCode Plan-mode benchmark",
+    )
+    p_rplan.add_argument("--base-url", required=True)
+    p_rplan.add_argument("--model", required=True)
+    p_rplan.add_argument("--domain", choices=["blood", "control"], default=None)
+    p_rplan.add_argument("--lang", choices=["blood", "rust", "python"], default=None)
+    p_rplan.add_argument(
+        "--mode",
+        choices=[m.value for m in ContextMode],
+        default=ContextMode.TINY_ANCHOR.value,
+    )
+    p_rplan.add_argument("--skill-path", type=Path, default=_default_skill_path())
+    p_rplan.add_argument("--no-skill-tool", action="store_true")
+    p_rplan.add_argument("--max-turns", type=int, default=12)
+    p_rplan.add_argument("--temperature", type=float, default=0.0)
+    p_rplan.add_argument("--max-tokens", type=int, default=1024)
+    p_rplan.add_argument("--seed", type=int, default=421)
+    p_rplan.add_argument("--timeout-s", type=float, default=120.0)
+    p_rplan.add_argument("--api-key-env", default="")
+    p_rplan.add_argument("--out", type=Path, default=None)
 
     p_srv = sub.add_parser(
         "serve",
@@ -859,6 +890,152 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"\nSummary ({args.model}, control/{summary['language']}, opencode): "
             f"pass={pass_total}/{len(tasks)}, edits={esr}, avg_turns={summary['avg_tool_turns']:.1f}"
+        )
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with args.out.open("w", encoding="utf-8") as f:
+                for tr in runs:
+                    f.write(json.dumps(dataclasses.asdict(tr), ensure_ascii=False) + "\n")
+            summary_path = args.out.with_suffix(".summary.json")
+            summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            print(f"Wrote {args.out} and {summary_path}")
+        return 0
+
+    if args.command == "verify-plan":
+        tasks = get_plan_tasks(domain=args.domain, language=args.lang)
+        passed = 0
+        for task in tasks:
+            ok, score, diag = verify_plan_task(task)
+            if ok:
+                passed += 1
+                print(f"PASS  {task.id:32s}  domain={task.domain:7s}  lang={task.language:6s}  score={score:.3f}")
+            else:
+                print(
+                    f"FAIL  {task.id:32s}  score={score:.3f}\n{diag}",
+                    file=sys.stderr,
+                )
+        print(f"\nVerified {passed}/{len(tasks)} Plan-mode tasks.")
+        return 0 if passed == len(tasks) else 1
+
+    if args.command == "run-plan":
+        mode = ContextMode(args.mode)
+        skill_text: str | None = None
+        if mode is ContextMode.FULL_SKILL:
+            if not args.skill_path.exists():
+                print(f"FULL_SKILL mode requires {args.skill_path}", file=sys.stderr)
+                return 1
+            skill_text = args.skill_path.read_text(encoding="utf-8")
+        elif not args.no_skill_tool and args.skill_path.exists():
+            skill_text = args.skill_path.read_text(encoding="utf-8")
+
+        api_key = ""
+        if args.api_key_env:
+            api_key = os.environ.get(args.api_key_env, "").strip()
+            if not api_key:
+                print(
+                    f"Environment variable {args.api_key_env} is not set or empty.",
+                    file=sys.stderr,
+                )
+                return 1
+
+        tasks = get_plan_tasks(domain=args.domain, language=args.lang)
+        enable_skill_tool = not args.no_skill_tool
+
+        def complete_plan_tools(messages: list[dict[str, object]], tools: list[dict[str, object]]):
+            return chat_complete_tools(
+                base_url=args.base_url,
+                model=args.model,
+                messages=messages,
+                tools=tools,
+                api_key=api_key,
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+                seed=args.seed,
+                timeout_s=args.timeout_s,
+            )
+
+        tracker = RunTelemetryTracker.start(base_url=args.base_url)
+        runs = []
+        pass_total = 0
+        for task in tasks:
+            tr = evaluate_plan_task(
+                task,
+                mode=mode,
+                model=args.model,
+                turn_fn=complete_plan_tools,
+                skill_text=skill_text,
+                enable_skill_tool=enable_skill_tool,
+                max_turns=args.max_turns,
+            )
+            runs.append(tr)
+            if tr.passed:
+                pass_total += 1
+                tag = f"PASS@{tr.tool_turns}t"
+            else:
+                tag = "FAIL  "
+            print(
+                f"{tag:7s}  {task.id:32s}  score={tr.plan_score:.3f}  "
+                f"f1={tr.grade.file_localization_f1:.2f}  mut={tr.grade.mutation_violations}  "
+                f"turns={tr.tool_turns}  model={tr.wall_ms}ms"
+            )
+
+        telemetry = tracker.finish(base_url=args.base_url)
+        mean_score = (sum(r.plan_score for r in runs) / len(runs)) if runs else 0.0
+        mean_f1 = (sum(r.grade.file_localization_f1 for r in runs) / len(runs)) if runs else 0.0
+        total_mutations = sum(r.grade.mutation_violations for r in runs)
+        total_prompt_tokens = sum(r.prompt_tokens for r in runs)
+        total_completion_tokens = sum(r.completion_tokens for r in runs)
+        total_model_wall_ms = sum(r.wall_ms for r in runs)
+        summary: dict[str, object] = {
+            "model": args.model,
+            "suite": "plan",
+            "domain": args.domain or "all",
+            "language": args.lang or "all",
+            "mode": mode.value,
+            "skill_tool_enabled": enable_skill_tool,
+            "max_turns": args.max_turns,
+            "seed": args.seed,
+            "total": len(tasks),
+            "pass_total": pass_total,
+            "mean_plan_score": round(mean_score, 4),
+            "mean_file_f1": round(mean_f1, 4),
+            "total_mutation_violations": total_mutations,
+            "avg_tool_turns": round((sum(r.tool_turns for r in runs) / len(runs)) if runs else 0.0, 2),
+            "skill_load_count": sum(1 for r in runs if r.skill_loaded),
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_completion_tokens": total_completion_tokens,
+            "total_model_wall_ms": total_model_wall_ms,
+            "effective_tokens_per_sec": (
+                round(total_completion_tokens / (total_model_wall_ms / 1000.0), 2)
+                if total_model_wall_ms > 0
+                else None
+            ),
+            "telemetry": telemetry,
+            "per_task": [
+                {
+                    "task_id": r.task_id,
+                    "domain": r.domain,
+                    "language": r.language,
+                    "passed": r.passed,
+                    "plan_score": r.plan_score,
+                    "file_localization_f1": r.grade.file_localization_f1,
+                    "grounded_exploration": r.grade.grounded_exploration,
+                    "symbol_recall": r.grade.symbol_recall,
+                    "constraint_recall": r.grade.constraint_recall,
+                    "step_order_ok": r.grade.step_order_ok,
+                    "verify_cmd_ok": r.grade.verify_cmd_ok,
+                    "mutation_violations": r.grade.mutation_violations,
+                    "tool_turns": r.tool_turns,
+                    "skill_loaded": r.skill_loaded,
+                    "wall_ms": r.wall_ms,
+                }
+                for r in runs
+            ],
+        }
+        print(
+            f"\nSummary ({args.model}, plan/{summary['domain']}, {mode.value}): "
+            f"pass={pass_total}/{len(tasks)}, mean_score={mean_score:.3f}, "
+            f"mean_f1={mean_f1:.3f}, mutations={total_mutations}"
         )
         if args.out is not None:
             args.out.parent.mkdir(parents=True, exist_ok=True)
