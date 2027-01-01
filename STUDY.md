@@ -36,6 +36,23 @@ The proposed Dory `recurrent_bridge` scope spans layers 12–38 around the 24-la
 - **OpenCode Build.** Report the final graded workspace after the tool loop. Record changes to source files, tool turns and exact edit applications separately. Successful replacement of a string says little about the correctness of the resulting program.
 - **Cost.** Record prompt tokens, completion tokens, their sum, model wall time, grading time and peak memory separately. Effective throughput is completion tokens divided by total model-request time, which includes prefill. A decode-only comparison requires repeated measurements at matched prompt and output lengths with cached generation timed separately.
 
+### Pre-registered Dory comparisons
+
+Use the language-only v3 pack and the same examples, order, update count, precision and target-token budget for each matched arm. Use the 15-task `eval` split for development at four recurrent passes, greedy decoding, a 2,048-token output cap and at most two visible-feedback repairs. The primary score is paired direct `@1` with the tiny anchor. Keep `@all` and first-attempt token costs separate. Use the same fixed training seed (421) for screening and record any later replication seeds separately. These comparisons guide selection. Reserve confirmatory claims for the proposed locked comparison in [confirm_v2](docs/confirm_v2.md).
+
+| Contrast | Fixed settings and decision |
+|---|---|
+| Approximate parameter match | Compare `D_bridge_r4` (1,802,240) with `S0_blood` (2,162,688), then `D_bridge_r8` (3,604,480) with jointly trained `S0_blood + D_bridge_r4` (3,964,928). Both LoRAs use `recurrent_bridge` and disjoint placement. Hold alpha/rank at 2. Report the 360,448-parameter gap in each pair. |
+| Learning rate | Give each trained Dory arm three trials at 0.5×, 1× and 2× its reference rates. Use 0.002 for state and 0.0002 for LoRA, setting both explicitly and scaling them together in joint arms. Report every score. Choose highest eval `@1`, then prefer the center rate, then the lower rate. Freeze that choice before blind testing. |
+| Loss | For each of `S0_blood` and rank-4 bridge `D_blood`, compare pure KL (`--loss kl --top-k 64 --kl-temp 1 --ce-weight 0`) against hard-label `--loss ce`. KL is renormalized over the teacher's selected logits. The trainer's default KL includes an extra CE term. Keep initialization, examples and LR grid identical. |
+| Placement | On Dory compare `placement="disjoint"` against `placement="all"` for the joint state and rank-4 bridge arm. Keep rank, scope, scaling and schedule fixed. Adding GDP projections raises LoRA capacity from 1,802,240 parameters on 40 targets to 3,244,032 on 95. Report the counts and avoid attributing a difference solely to interference. |
+
+**Zero-training prompt control.** Before scoring, condense the screened guide once to 800–1,000 Dory tokens, audit it for overlap and record its hash. Supply it to the frozen model with `run --mode full_skill --skill-path <compressed-guide>`. Compare against no anchor, tiny anchor, full guide and adapters on the same tasks. Plot mean actual first-request prefill tokens against `@1`. Mark a point dominated when another uses no more tokens and solves at least as many tasks, with one strict improvement. Report training cost separately.
+
+**Retention.** Cross frozen and `S0_blood` with `no_anchor` and `tiny_anchor` at `run --distractor-tokens` 0, 2048 and 4096. Use the same adapter and the same synthetic archive at each length. The prefix follows the system instruction and precedes the task in the first user message. Both the state and any anchor therefore precede the distractor. Record the requested length, prefix digest and actual prompt usage. Compare the paired state gain over frozen within each anchor at each length, then its change from length zero. Flag truncation or context overflow explicitly. Use direct `@1` first and analyze repairs and OpenCode separately, with guide access disabled for OpenCode.
+
+**Latency and deployment.** Use [bench_latency.py](scripts/bench_latency.py) on dense Torch and MLX Dory checkpoints. For batch one and four passes, compare frozen, S0, unmerged LoRA and the same LoRA merged into the weights. Match token IDs, precision and device within backend. Use 512, 2,048 and 4,096 prompt tokens and 256 forced single-token cached steps. Interleave arms with a fixed seed, discard two warmups and report medians and IQRs over seven trials per condition. Check merged/unmerged logit agreement at prefill and the final decode step. Report model-side TTFT through prefill logits including cache creation and state seeding, and TPOT in milliseconds per cached step. Exclude tokenization, sampling, network, loading and merge time. These timings describe steady-state compute. For multi-tenant hot-swap serving compare S0 with unmerged LoRA and measure adapter switch time and memory separately. For a dedicated deployment compare with merged LoRA and disclose merge time and storage per variant.
+
 ## 3. Benchmarks and training data
 
 ### Core Blood tasks
@@ -153,9 +170,21 @@ On the final-count scale, the combined `S0` and anchor interaction is **5 − 3 
 
 ## 6. Proposed roadmap
 
-1. **Phase A, Dory language experiments.** Establish fresh frozen baselines. Use matched language-only subsets for the data-scale study. Compare zero and warm starts, rank-4 and rank-8 bridge LoRAs, combined adapters, and loop depths 1 and 4. Reuse teacher caches only with matching checkpoint, tokenizer, template, precision, rendered inputs and target alignment.
-2. **Phase B, Dory OpenCode.** Validate Plan and Build action supervision and the matched builder experiment. Compare the language-only and mixed interventions separately. Measure model behavior before and after swapping each adapter.
-3. **Phase C, Nemotron language experiments.** Verify state-dependent logits, gradients, updates and save/load behavior on the target backend before scheduling larger runs. Compare standard and expanded guides, LoRA, initial state and offset.
-4. **Phase D, Nemotron OpenCode and prospective confirmation.** Repeat the paired design. Freeze task families, hidden tests, primary outcome, model selection rule, budgets and training seeds before opening a new blind set. Keep confirmation runs separate from development.
+1. **Phase A, Dory language experiments.** Re-establish frozen baselines including the compressed guide. Run the parameter, learning-rate, loss and placement comparisons in Section 2. Compare zero and snapshot starts, then test the selected checkpoints at loop depths 1 and 4, across the retention grid and in the latency benchmark. Use matched language-only subsets for data-scale experiments. Reuse teacher caches only when checkpoint, tokenizer, template, precision, rendered inputs and target alignment match.
+2. **Phase B, Dory OpenCode.** Distinguish **joint co-training** (`S0_blood + D_blood`, both updated together on Blood) from a **zero-shot modular plug-in** (`S0_blood + D_opencode`, independently trained components combined at inference without joint updates or combination-specific tuning). Require nonempty, adequately sized train and held-out action sets for each OpenCode mode first. Run the four cells in Section 4 separately for Plan and Build, including the fixed-builder comparison. Keep the language-only and mixed interventions separate.
+3. **Phase C, Nemotron 3 Nano.** Use the minimum matrix below. Check state-sensitive logits, checkpointed gradients, updates and save/load parity on the target backend before interpreting any score.
+4. **Phase D, Nemotron OpenCode and prospective confirmation.** Repeat the paired design. Freeze task families, hidden tests, primary outcome, model selection rule, budgets and training seeds before opening the new blind set. Keep it separate from development.
 
-State compression, alternative anchor strategies and cross-family comparisons remain future work.
+### Minimum decisive Nano matrix for a 120-minute RTX PRO 6000 window
+
+Pre-stage checkpoints and screened data. Count loading, backend validation, training, evaluation and artifact saving against the window. Use one fixed language-only subset, matched training updates for trained arms and the same eval tasks, tiny anchor, decoding and first-attempt budget throughout. Estimate remaining capacity from the first timed steps before committing to a common update count. Run these five cells in order.
+
+| Priority | Arm | Question |
+|---:|---|---|
+| 1 | Frozen | What does the unchanged checkpoint solve? |
+| 2 | `s0_snapshot` | What changes with a screened guide snapshot alone? |
+| 3 | `s0_blood` | What does training from that same snapshot add? |
+| 4 | `d_blood` | What does disjoint LoRA alone add? |
+| 5 | `s0+d_blood` | What does joint training add over each component, using the same state start as cell 3? |
+
+Reserve time to save metrics and adapters before the cutoff. If the minimum matrix is incomplete, report missing cells and withhold conclusions that require them. Only after all five cells finish, use remaining time for **stretch runs** of `O_blood` and the Director's Cut expanded-guide snapshot. Keep them exploratory. State compression and cross-family comparisons remain future work.

@@ -524,6 +524,28 @@ def _offset_gdp_mlx(m: Any, offset: Any, x: Any, mask: Any, cache: Any) -> Any:
     return m.out_proj((y.reshape(b, t, m.vd) * m.norm.weight).astype(x.dtype))
 
 
+def make_mlx_cache(model: Any, s0: dict[str, Any] | None = None):
+    """Seed every GDP loop using MLX's compact layout, shared by serving and timing."""
+    cache = model.make_cache()
+    if s0 is None:
+        return cache
+    if not hasattr(model, "_cache_plan") or set(s0) != {f"p{i}" for i in DORY_GDP_SITES}:
+        raise ValueError("MLX S0 requires a per-loop cache plan and all Dory GDP sites")
+    plan, count = model._cache_plan()
+    if count != len(cache):
+        raise ValueError("Inconsistent MLX cache size")
+    seeded = set()
+    for site in DORY_GDP_SITES:
+        for loop in range(model.args.n_recurrent_loops):
+            slot = plan.get((site - 1, loop))
+            if (slot is None or not 0 <= slot < count or slot in seeded
+                    or model.args.layer_types[site - 1] != "linear_attention"):
+                raise ValueError("Incompatible Dory MLX recurrent cache layout")
+            cache[slot][1] = s0[f"p{site}"][None, ...]
+            seeded.add(slot)
+    return cache
+
+
 class MLXDoryBackend(BaseDoryBackend):
     """Apple Silicon MLX backend for Dory 2.0 4B with S0 and O (s_offset) hooks."""
 
@@ -611,12 +633,7 @@ class MLXDoryBackend(BaseDoryBackend):
         with self._lock:
             if hasattr(self.model, "set_loops"):
                 self.model.set_loops(req.k)
-            cache = self.model.make_cache()
-            if s0 is not None:
-                for site in DORY_GDP_SITES:
-                    key = f"p{site}"
-                    if key in s0 and site - 1 < len(cache):
-                        cache[site - 1][1] = mx.broadcast_to(s0[key][None, ...], (1, *s0[key].shape))
+            cache = make_mlx_cache(self.model, s0)
             key = mx.random.key((req.seed or 421) % 2**64)
             generated: list[int] = []
             finish_reason = "length"

@@ -18,6 +18,7 @@ from .runner import (
     PINNED_BLOOD_VERSION,
     chat_complete_rich,
     check_pinned_blood_version,
+    distractor_prefix,
     evaluate_task,
     export_distill_pack,
     grade_shadow_pair,
@@ -115,6 +116,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument("--skill-path", type=Path, default=_default_skill_path())
     p_run.add_argument("--max-repairs", type=int, default=2)
+    p_run.add_argument("--distractor-tokens", type=int, default=0, metavar="N",
+                       help="Prepend a synthetic repository archive to the task (approximate Dory tokens)")
     p_run.add_argument("--max-turns", type=int, default=24, help="Max tool turns for --harness opencode (default 24)")
     p_run.add_argument(
         "--no-skill-tool",
@@ -548,6 +551,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
+        if args.distractor_tokens < 0:
+            parser.error("--distractor-tokens must be nonnegative")
+        prefix = distractor_prefix(args.distractor_tokens)
         mode = ContextMode(args.mode)
         harness = HarnessMode(args.harness)
         skill_text: str | None = None
@@ -638,6 +644,7 @@ def main(argv: list[str] | None = None) -> int:
                     model=args.model,
                     turn_fn=complete_tools,
                     skill_text=skill_text,
+                    distractor_tokens=args.distractor_tokens,
                     enable_skill_tool=enable_skill_tool,
                     max_turns=args.max_turns,
                     blood_cmd=args.blood_cmd,
@@ -649,6 +656,7 @@ def main(argv: list[str] | None = None) -> int:
                     model=args.model,
                     complete_fn=complete,
                     skill_text=skill_text,
+                    distractor_tokens=args.distractor_tokens,
                     max_repairs=args.max_repairs,
                     blood_cmd=args.blood_cmd,
                 )
@@ -753,6 +761,8 @@ def main(argv: list[str] | None = None) -> int:
             "model": args.model,
             "mode": mode.value,
             "harness": harness.value,
+            "distractor_tokens": args.distractor_tokens,
+            "distractor_sha256": hashlib.sha256(prefix.encode()).hexdigest() if prefix else None,
             "split": tasks[0].split.value if tasks else args.split,
             "family": None if args.preset else args.family,
             "preset": args.preset,

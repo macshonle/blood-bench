@@ -124,6 +124,27 @@ def extract_blood_code(response_text: str) -> str:
     return response_text.strip()
 
 
+def distractor_prefix(tokens: int) -> str:
+    """Synthetic repository context, independent of task, model and local files.
+
+    The header and each three-digit manifest entry cost 16 Dory tokens.
+    Round to whole lines so a longer trial extends the same archive.
+    Endpoint prompt usage is authoritative for other tokenizers.
+    """
+    if tokens < 0:
+        raise ValueError("distractor tokens must be nonnegative")
+    if tokens == 0:
+        return ""
+    if tokens < 9:
+        return "Repository archive\n\n"
+    lines = ["# Repository snapshot\nArchived project documentation index with team names and publication status."]
+    teams = ("red", "blue", "green", "gold", "silver")
+    statuses = ("draft", "reviewed", "pending", "published")
+    for i in range(1, (tokens + 8) // 16):
+        lines.append(f"docs/archive/notes-{i:03d}.md | team {teams[i % len(teams)]} | status {statuses[i % len(statuses)]}")
+    return "\n".join(lines) + "\n\n"
+
+
 def build_messages(
     task: Task,
     mode: ContextMode,
@@ -131,6 +152,7 @@ def build_messages(
     skill_text: str | None = None,
     prior_code: str | None = None,
     prior_diagnostic: str | None = None,
+    distractor_tokens: int = 0,
 ) -> list[dict[str, str]]:
     """Build chat messages for full_skill, tiny_anchor, or no_anchor arms."""
     if mode is ContextMode.FULL_SKILL:
@@ -153,7 +175,7 @@ def build_messages(
     ]
     messages: list[dict[str, str]] = [
         {"role": "system", "content": system},
-        {"role": "user", "content": "\n\n".join(user_parts)},
+        {"role": "user", "content": distractor_prefix(distractor_tokens) + "\n\n".join(user_parts)},
     ]
     if prior_code is not None and prior_diagnostic is not None:
         messages.append({"role": "assistant", "content": f"```blood\n{prior_code}\n```"})
@@ -595,6 +617,7 @@ def evaluate_task(
     complete_fn: Callable[[list[dict[str, str]]], str | DirectCompletion],
     skill_text: str | None = None,
     max_repairs: int = 2,
+    distractor_tokens: int = 0,
     blood_cmd: str = "blood",
     timeout_s: float = 30.0,
     grade_fn: Callable[[Task, str], GradeResult] | None = None,
@@ -613,6 +636,7 @@ def evaluate_task(
             skill_text=skill_text,
             prior_code=prior_code,
             prior_diagnostic=prior_diag,
+            distractor_tokens=distractor_tokens,
         )
         t0 = time.perf_counter()
         resp = complete_fn(messages)

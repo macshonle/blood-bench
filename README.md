@@ -35,6 +35,17 @@ uv run blood-bench check-overlap
 
 For local trainer, state and serving tests, use `uv run --extra cuda pytest` with a compatible PyTorch build. The small fixtures can run on CPU. Native Hugging Face tests use a randomly initialized miniature Nemotron-H. CUDA kernels and full checkpoints need separate verification. MLX support is available through `--extra mlx`.
 
+## Retention and latency
+
+For direct or OpenCode evaluations, add `--distractor-tokens 2048` or `4096` to `blood-bench run`. The default of zero preserves the original prompt. See [the study protocol](STUDY.md#2-evaluation-protocol) for the paired arms and timing boundaries.
+
+Run a synthetic CPU latency smoke test with `uv run --with torch --with numpy python scripts/bench_latency.py --tiny`. For measurements, supply trusted local dense weights and adapters. Use `--extra mlx` and `--backend mlx` for MLX.
+
+```sh
+uv run --extra cuda python scripts/bench_latency.py --backend torch \
+  --model-dir "$DORY_MODEL" --s0 "$S0" --lora "$LORA" --out runs/latency.json
+```
+
 ## Data and experiment boundaries
 
 - The [v3 build recipe](scripts/distill_v3.md) lists local inputs and hashes. Run `uv run python scripts/build_distill_v3.py` to reproduce both locked packs. Trainers default to `runs/distill_v3_lang.jsonl`. Pass the mixed pack explicitly for the separate action intervention. The generic `export-distill` command produces a custom export.

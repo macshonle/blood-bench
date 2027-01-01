@@ -23,6 +23,7 @@ from typing import Any
 from .catalog import TINY_ANCHOR_OPENCODE
 from .runner import (
     PACKAGE_MANIFEST,
+    distractor_prefix,
     grade_shadow_pair,
     grade_solution,
     parse_blood_cmd,
@@ -500,6 +501,7 @@ def build_opencode_messages(
     *,
     skill_text: str | None = None,
     enable_skill_tool: bool = True,
+    distractor_tokens: int = 0,
 ) -> list[dict[str, Any]]:
     """Build initial system + user messages for the OpenCode tool-loop harness."""
     tool_list = (
@@ -531,7 +533,7 @@ def build_opencode_messages(
     ]
     return [
         {"role": "system", "content": system},
-        {"role": "user", "content": "\n\n".join(user_parts)},
+        {"role": "user", "content": distractor_prefix(distractor_tokens) + "\n\n".join(user_parts)},
     ]
 
 
@@ -623,6 +625,7 @@ def evaluate_task_opencode(
     skill_text: str | None = None,
     enable_skill_tool: bool = True,
     max_turns: int = 24,
+    distractor_tokens: int = 0,
     blood_cmd: str = "blood",
     timeout_s: float = 30.0,
     grade_fn: Callable[[Task, str], GradeResult] | None = None,
@@ -635,7 +638,8 @@ def evaluate_task_opencode(
         else [t for t in OPENCODE_TOOLS if t["function"]["name"] != "skill"]
     )
     messages = build_opencode_messages(
-        task, mode, skill_text=skill_text, enable_skill_tool=enable_skill_tool
+        task, mode, skill_text=skill_text, enable_skill_tool=enable_skill_tool,
+        distractor_tokens=distractor_tokens,
     )
     trace: list[ToolCallRecord] = []
     total_model_ms = 0
