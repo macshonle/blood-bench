@@ -98,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument("--skill-path", type=Path, default=_default_skill_path())
     p_run.add_argument("--max-repairs", type=int, default=2)
-    p_run.add_argument("--max-turns", type=int, default=16, help="Max tool turns for --harness opencode (default 16)")
+    p_run.add_argument("--max-turns", type=int, default=24, help="Max tool turns for --harness opencode (default 24)")
     p_run.add_argument(
         "--no-skill-tool",
         action="store_true",
@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rctrl.add_argument("--base-url", required=True)
     p_rctrl.add_argument("--model", required=True)
     p_rctrl.add_argument("--lang", choices=["python", "rust"], default=None)
-    p_rctrl.add_argument("--max-turns", type=int, default=16)
+    p_rctrl.add_argument("--max-turns", type=int, default=24)
     p_rctrl.add_argument("--temperature", type=float, default=0.0)
     p_rctrl.add_argument("--max-tokens", type=int, default=1024)
     p_rctrl.add_argument("--seed", type=int, default=421)

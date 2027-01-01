@@ -1086,7 +1086,7 @@ def evaluate_control_task(
     *,
     model: str,
     turn_fn: Callable[[list[dict[str, Any]], list[dict[str, Any]]], ModelTurn],
-    max_turns: int = 16,
+    max_turns: int = 24,
     timeout_s: float = 60.0,
 ) -> TaskRun:
     """Run the OpenCode multi-turn tool loop on one non-Blood control task."""

@@ -535,7 +535,7 @@ def evaluate_task_opencode(
     turn_fn: Callable[[list[dict[str, Any]], list[dict[str, Any]]], ModelTurn],
     skill_text: str | None = None,
     enable_skill_tool: bool = True,
-    max_turns: int = 16,
+    max_turns: int = 24,
     blood_cmd: str = "blood",
     timeout_s: float = 30.0,
     grade_fn: Callable[[Task, str], GradeResult] | None = None,
