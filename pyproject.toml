@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "blood-bench"
 version = "0.1.0"
-description = "Zero-contamination refinement-type and agentic coding benchmark for the Blood programming language."
+description = "Compiler-graded refinement-type and agentic coding benchmark for the Blood programming language."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11,<3.14"

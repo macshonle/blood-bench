@@ -34,6 +34,9 @@ def test_confirm_metadata_and_criteria(tmp_path, monkeypatch, model, limit, temp
     summary = json.loads(out.with_suffix(".summary.json").read_text())
     rows = list(map(json.loads, out.read_text().splitlines()))
     assert summary["split"] == "confirm"
+    assert len(summary["harness_sha256"]) == len(summary["fixtures_sha256"]) == 64
+    assert set(summary["family_ids"]) == {r["task_id"] for r in rows}
+    assert summary["total_tokens"] == summary["total_prompt_tokens"] + summary["total_completion_tokens"]
     assert len(rows) == len(requests) == summary["total"] == 8
     assert summary["pass_total"] == sum(row["passed"] for row in rows)
     assert summary["criteria_at_1"] is None

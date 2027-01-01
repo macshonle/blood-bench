@@ -33,6 +33,20 @@ def _default_skill_path() -> Path:
     return Path("vendor/blood/SKILL.md")
 
 
+def _run_identity(tasks: list) -> dict:
+    """Identify the fixtures and actual harness source even in a dirty checkout."""
+    code = hashlib.sha256()
+    for path in sorted(Path(__file__).parent.glob("*.py")):
+        code.update(path.name.encode())
+        code.update(hashlib.sha256(path.read_bytes()).digest())
+    fixtures = json.dumps([dataclasses.asdict(t) for t in tasks], sort_keys=True, ensure_ascii=False)
+    return {
+        "harness_sha256": code.hexdigest(),
+        "fixtures_sha256": hashlib.sha256(fixtures.encode()).hexdigest(),
+        "family_ids": {t.id: t.family_id for t in tasks},
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="blood-bench")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -420,6 +434,11 @@ def main(argv: list[str] | None = None) -> int:
               f"({args.ngram} words for prompts, {max(12, args.ngram)} for artifacts).")
         return 0
 
+    if args.command in ("verify-refs", "verify-repairs", "verify-shadow"):
+        if not check_pinned_blood_version(preflight(args.blood_cmd)):
+            print("Verification requires Blood 0.0.28 build #43475fb3", file=sys.stderr)
+            return 1
+
     if args.command == "verify-refs":
         split = Split(args.split) if args.split else None
         family = TaskFamily(args.family) if args.family else None
@@ -723,6 +742,7 @@ def main(argv: list[str] | None = None) -> int:
         final_atts = [r.attempts[-1] for r in runs if r.attempts]
         first_attempt = next((a for r in runs for a in r.attempts), None)
         summary: dict[str, object] = {
+            **_run_identity(tasks),
             "model": args.model,
             "mode": mode.value,
             "harness": harness.value,
@@ -752,6 +772,7 @@ def main(argv: list[str] | None = None) -> int:
             "finish_reasons": finish_reasons,
             "total_prompt_tokens": total_prompt_tokens,
             "total_completion_tokens": total_completion_tokens,
+            "total_tokens": total_prompt_tokens + total_completion_tokens,
             "total_model_wall_ms": total_model_wall_ms,
             "total_grade_wall_ms": total_grade_wall_ms,
             "effective_tokens_per_sec": (
@@ -888,6 +909,7 @@ def main(argv: list[str] | None = None) -> int:
             for r in runs
         ]
         summary: dict[str, object] = {
+            **_run_identity(tasks),
             "model": args.model,
             "suite": "control",
             "effective_max_tokens": runs[0].attempts[0].effective_max_tokens if runs else None,
@@ -904,6 +926,7 @@ def main(argv: list[str] | None = None) -> int:
             "avg_tool_turns": (sum(r.tool_turns for r in runs) / len(runs)) if runs else 0.0,
             "total_prompt_tokens": total_prompt_tokens,
             "total_completion_tokens": total_completion_tokens,
+            "total_tokens": total_prompt_tokens + total_completion_tokens,
             "total_model_wall_ms": total_model_wall_ms,
             "total_grade_wall_ms": total_grade_wall_ms,
             "effective_tokens_per_sec": (
@@ -1038,8 +1061,10 @@ def main(argv: list[str] | None = None) -> int:
         total_completion_tokens = sum(r.completion_tokens for r in runs)
         total_model_wall_ms = sum(r.wall_ms for r in runs)
         summary: dict[str, object] = {
+            **_run_identity(tasks),
             "model": args.model,
             "suite": "plan",
+            "skill_sha256": hashlib.sha256(skill_text.encode()).hexdigest() if skill_text else None,
             "effective_max_tokens": runs[0].effective_max_tokens if runs else None,
             "effective_temperature": runs[0].effective_temperature if runs else None,
             "domain": args.domain or "all",
@@ -1057,6 +1082,7 @@ def main(argv: list[str] | None = None) -> int:
             "skill_load_count": sum(1 for r in runs if r.skill_loaded),
             "total_prompt_tokens": total_prompt_tokens,
             "total_completion_tokens": total_completion_tokens,
+            "total_tokens": total_prompt_tokens + total_completion_tokens,
             "total_model_wall_ms": total_model_wall_ms,
             "effective_tokens_per_sec": (
                 round(total_completion_tokens / (total_model_wall_ms / 1000.0), 2)
