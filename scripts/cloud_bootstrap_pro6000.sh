@@ -70,10 +70,10 @@ Next Wave 2 commands (run inside tmux):
      uv run blood-bench train-dory --model-dir nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 \
        --arm o+d --lora-placement all --out runs/wave2/dory_o_d_overlap.safetensors
 
-  2. Stream non-Blood OpenCode SFT slices (deterministic UUID-hash holdout):
-     uv run blood-bench export-opencode-sft --slice opencode_build --max-train 2000 --max-holdout 500 \
+  2. Stream non-Blood OpenCode SFT slices (normalized question holdout):
+     uv run --extra sft blood-bench export-opencode-sft --slice opencode_build --max-train 2000 --max-holdout 500 \
        --train-out runs/wave2/opencode_build_train.jsonl --holdout-out runs/wave2/opencode_build_holdout.jsonl
-     uv run blood-bench export-opencode-sft --slice opencode_plan --max-train 1000 --max-holdout 250 \
+     uv run --extra sft blood-bench export-opencode-sft --slice opencode_plan --max-train 1000 --max-holdout 250 \
        --train-out runs/wave2/opencode_plan_train.jsonl --holdout-out runs/wave2/opencode_plan_holdout.jsonl
 
   3. Before terminating the VM (Minute 112-120), archive & hash all results:

@@ -305,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
         "export-opencode-sft",
         help="Stream nvidia/Nemotron-SFT-OpenCode-v1 into disjoint train/holdout JSONL slices",
     )
-    p_osft.add_argument("--slice", required=True, choices=["opencode_build", "opencode_plan", "all"])
+    p_osft.add_argument("--slice", required=True, choices=["opencode_build", "opencode_plan"])
     p_osft.add_argument("--dataset-id", default="nvidia/Nemotron-SFT-OpenCode-v1")
     p_osft.add_argument("--subset", action="append", default=[], help="HF subset(s); defaults to standard 4 subsets")
     p_osft.add_argument("--local-jsonl", type=Path, action="append", default=[], help="Offline/cached JSONL input(s)")
@@ -314,8 +314,11 @@ def main(argv: list[str] | None = None) -> int:
     p_osft.add_argument("--max-train", type=int, default=2000)
     p_osft.add_argument("--max-holdout", type=int, default=500)
     p_osft.add_argument("--holdout-fraction", type=float, default=0.005)
-    p_osft.add_argument("--max-chars", type=int, default=24000)
-    p_osft.add_argument("--salt", default="blood-bench-opencode-v1")
+    p_osft.add_argument("--max-seq-len", type=int, default=2048)
+    p_osft.add_argument("--tokenizer", type=Path, default=Path("../dory2/model/tokenizer.json"),
+                        help="Dory tokenizer JSON or local HF tokenizer directory")
+    p_osft.add_argument("--revision", help="Override the pinned upstream dataset revision")
+    p_osft.add_argument("--salt", default="blood-bench-opencode-v2")
 
     p_ntr = sub.add_parser(
         "train-nemotron",
@@ -1172,7 +1175,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "export-opencode-sft":
         from .opencode_sft import (
+            DEFAULT_REVISION,
             DEFAULT_SUBSETS,
+            EmptySliceError,
             export_opencode_slice,
             iter_hf_streaming,
             iter_local_jsonl,
@@ -1182,22 +1187,29 @@ def main(argv: list[str] | None = None) -> int:
             records = iter_local_jsonl(args.local_jsonl)
         else:
             subsets = tuple(args.subset) if args.subset else DEFAULT_SUBSETS
-            records = iter_hf_streaming(dataset_id=args.dataset_id, subsets=subsets)
-        res = export_opencode_slice(
-            records,
-            slice_name=args.slice,
-            train_out=args.train_out,
-            holdout_out=args.holdout_out,
-            max_train=args.max_train,
-            max_holdout=args.max_holdout,
-            holdout_fraction=args.holdout_fraction,
-            max_chars=args.max_chars,
-            salt=args.salt,
-        )
+            records = iter_hf_streaming(dataset_id=args.dataset_id, subsets=subsets,
+                                        revision=args.revision or DEFAULT_REVISION)
+        if args.tokenizer.is_dir():
+            from transformers import AutoTokenizer
+            tokenizer = AutoTokenizer.from_pretrained(str(args.tokenizer), local_files_only=True)
+            if not tokenizer.chat_template:
+                parser.error("A local HF tokenizer must supply the runtime chat template")
+        else:
+            from tokenizers import Tokenizer
+            tokenizer = Tokenizer.from_file(str(args.tokenizer))
+        try:
+            res = export_opencode_slice(
+                records, tokenizer=tokenizer, slice_name=args.slice, train_out=args.train_out,
+                holdout_out=args.holdout_out, max_train=args.max_train, max_holdout=args.max_holdout,
+                holdout_fraction=args.holdout_fraction, max_seq_len=args.max_seq_len, salt=args.salt,
+            )
+        except EmptySliceError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         print(
             f"Exported {res.slice_name}: train={res.train_count} ({res.train_path}, sha256={res.train_sha256[:12]}), "
             f"holdout={res.holdout_count} ({res.holdout_path}, sha256={res.holdout_sha256[:12]}), "
-            f"skipped_blood={res.skipped_blood_contamination}, skipped_filter={res.skipped_filter}"
+            f"funnel={json.dumps(res.funnel, sort_keys=True)}"
         )
         return 0
 

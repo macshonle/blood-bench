@@ -9,6 +9,7 @@ discipline is exercised under the exact same OpenCode tool loop as `blood-bench`
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 import tempfile
@@ -36,8 +37,17 @@ from .schema import (
 
 # Control tasks omit the Blood-specific `skill` tool so the palette matches standard OpenCode.
 CONTROL_OPENCODE_TOOLS: list[dict[str, Any]] = [
-    t for t in OPENCODE_TOOLS if t["function"]["name"] != "skill"
+    copy.deepcopy(t) for t in OPENCODE_TOOLS if t["function"]["name"] != "skill"
 ]
+# The general-purpose palette must not teach the target language through
+# examples in the schema descriptions.
+for _tool in CONTROL_OPENCODE_TOOLS:
+    _fn = _tool["function"]
+    if _fn["name"] == "shell":
+        _fn["description"] = "Run a command inside the workspace."
+    elif _fn["name"] == "glob":
+        _fn["description"] = "List workspace files matching a glob pattern."
+        _fn["parameters"]["properties"]["pattern"]["description"] = "Glob relative to the workspace root."
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ Supported Wave 2 arms:
 
 Accepts both Blood distillation JSONL (`teacher_messages`/`student_messages`/
 `target_completion`, supporting top-k raw-logit KL or CE) and OpenCode SFT JSONL
-from `blood-bench export-opencode-sft` (`messages`, CE on final assistant turn).
+from `blood-bench export-opencode-sft` (`messages`, masked CE on each assistant turn).
 Hard-refuses any record where `split != "train"`.
 """
 
@@ -54,6 +54,7 @@ from .nemotron_hooks import (
     iter_nemotron_lora_targets,
 )
 from .telemetry import RunTelemetryTracker
+from .supervision import supervised_turns
 
 
 @dataclass(frozen=True)
@@ -133,12 +134,10 @@ def _encode_messages_and_target(
         msgs = rec["teacher_messages"] if for_teacher else _student_messages_for_mode(rec["student_messages"], student_mode)
         target_text = str(rec["target_completion"]).strip()
     elif "messages" in rec:
-        raw_msgs = list(rec["messages"])
-        last_asst = max((i for i, m in enumerate(raw_msgs) if m.get("role") == "assistant"), default=-1)
-        if last_asst <= 0:
-            raise ValueError(f"OpenCode SFT record {rec.get('uuid')!r} has no assistant target turn")
-        msgs = raw_msgs[:last_asst]
-        target_text = str(raw_msgs[last_asst].get("content") or "").strip()
+        turns = supervised_turns(tokenizer, rec, max_seq_len=max_seq_len)
+        if len(turns) != 1:
+            raise ValueError("Use supervised_turns for multi-turn SFT")
+        return turns[0]
     else:
         raise ValueError("Training record must contain either 'target_completion' or 'messages'")
 
@@ -364,12 +363,14 @@ def train_nemotron_adapter(
     if cfg.loss == "kl" and not all("teacher_messages" in r for r in records):
         raise ValueError("loss='kl' requires Blood distillation records with 'teacher_messages'; use --loss ce for OpenCode SFT JSONL")
 
-    student_examples = [
-        _encode_messages_and_target(
-            tokenizer, rec, student_mode=cfg.student_mode, max_seq_len=cfg.max_seq_len, for_teacher=False
-        )
-        for rec in records
-    ]
+    student_examples = []
+    for rec in records:
+        if "target_completion" in rec:
+            student_examples.append(_encode_messages_and_target(
+                tokenizer, rec, student_mode=cfg.student_mode, max_seq_len=cfg.max_seq_len
+            ))
+        else:
+            student_examples.extend(supervised_turns(tokenizer, rec, max_seq_len=cfg.max_seq_len))
 
     teacher_topk: list[tuple[torch.Tensor, torch.Tensor]] | None = None
     teacher_precompute_s = 0.0
@@ -461,7 +462,7 @@ def train_nemotron_adapter(
 
     all_params = [p for g in param_groups for p in g["params"]]
     optimizer = torch.optim.AdamW(param_groups)
-    steps_per_epoch = max(1, math.ceil(len(records) / max(1, cfg.grad_accum)))
+    steps_per_epoch = max(1, math.ceil(len(student_examples) / max(1, cfg.grad_accum)))
     total_steps = max(1, cfg.epochs * steps_per_epoch)
     warmup_steps = int(total_steps * cfg.warmup_ratio)
 
@@ -479,7 +480,7 @@ def train_nemotron_adapter(
     with (_attach_lora_hooks(model, lora_params) if lora_params else ExitStack()):
         for epoch in range(cfg.epochs):
             ep_t0 = time.perf_counter()
-            perm = torch.randperm(len(records), generator=torch.Generator().manual_seed(cfg.seed + epoch)).tolist()
+            perm = torch.randperm(len(student_examples), generator=torch.Generator().manual_seed(cfg.seed + epoch)).tolist()
             optimizer.zero_grad(set_to_none=True)
             ep_loss_sum = 0.0
             ep_kl_sum = 0.0
@@ -538,7 +539,7 @@ def train_nemotron_adapter(
                     accum_count = 0
                     global_step += 1
 
-            n_rec = len(records)
+            n_rec = len(student_examples)
             ep_row: dict[str, Any] = {
                 "epoch": epoch + 1,
                 "mean_loss": round(ep_loss_sum / n_rec, 5),
@@ -624,6 +625,7 @@ def train_nemotron_adapter(
         "distill_path": str(cfg.distill_path),
         "distill_sha256": distill_sha256,
         "num_sites": len(sites),
+        "supervised_turns": len(student_examples),
         "num_records": len(records),
         "loss": cfg.loss,
         "student_mode": cfg.student_mode,

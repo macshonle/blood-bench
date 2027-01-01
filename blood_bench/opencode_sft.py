@@ -1,48 +1,30 @@
-"""Streaming slicer & deterministic UUID-hash holdout for `nvidia/Nemotron-SFT-OpenCode-v1`.
-
-Implements the non-Blood OpenCode training/holdout split described in STUDY.md
-Section 4 for training `D_opencode` (harness/editing LoRA) and `O_plan`
-(read-only architectural planning state offset):
-
-- Deterministic SHA-256 UUID-hash partitioning guarantees zero train/holdout
-  overlap independent of streaming order or subset interleaving.
-- Defensive contamination filter drops any trajectory mentioning Blood
-  (`blood check`, `.blood`, `blood-bench`) so `D_opencode` remains a pure
-  non-Blood harness control for the 2x2 double-dissociation matrix.
-- Supports both local `.jsonl` inputs (for offline unit tests and cached
-  shards) and Hugging Face streaming (`datasets.load_dataset(..., streaming=True)`).
-"""
+"""Pinned OpenCode ingestion with question-level grouping and action supervision."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+import tempfile
+import unicodedata
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-DEFAULT_DATASET_ID = "nvidia/Nemotron-SFT-OpenCode-v1"
-DEFAULT_SUBSETS: tuple[str, ...] = (
-    "general",
-    "agent_skills",
-    "agent_skills_question_tool",
-    "question_tool",
-)
-PLAN_CATEGORIES: frozenset[str] = frozenset(
-    {
-        "planning_and_task_structuring",
-        "architecture_and_design",
-        "requirements_clarification",
-    }
-)
-PLAN_SUBSETS: frozenset[str] = frozenset({"agent_skills_question_tool", "question_tool"})
+from .control_tasks import CONTROL_OPENCODE_TOOLS
+from .plan_tasks import OPENCODE_PLAN_TOOLS_NO_SKILL, parse_plan_json
+from .supervision import supervised_turns
 
-_BLOOD_CONTAM_RE = re.compile(
-    r"(?:\bblood-bench\b|\bblood\s+(?:check|test|map|run)\b|\.blood\b|blood_bench)",
-    re.IGNORECASE,
-)
+DEFAULT_DATASET_ID = "nvidia/Nemotron-SFT-OpenCode-v1"
+DEFAULT_REVISION = "556d5237acff203f3e1a0be49428634c3606cda2"
+DEFAULT_SUBSETS = ("general", "agent_skills", "agent_skills_question_tool", "question_tool")
+PLAN_CATEGORIES = {"planning_and_task_structuring", "architecture_and_design", "requirements_clarification"}
+PLAN, BUILD = "opencode_plan", "opencode_build"
+_BLOOD = re.compile(r"\bblood\b|blood_bench|\bbench_task\b", re.I)
+_MUTATIONS = {"edit", "write", "bash", "shell"}
+_WORKSPACE = re.compile(r"^/workspace/data/swe/generated/[^/]+/[a-f\d-]{36}/")
 
 
 @dataclass(frozen=True)
@@ -50,203 +32,267 @@ class SliceSummary:
     slice_name: str
     train_count: int
     holdout_count: int
-    skipped_blood_contamination: int
-    skipped_filter: int
     train_path: Path
     holdout_path: Path
     train_sha256: str
     holdout_sha256: str
+    funnel: dict[str, int]
 
 
-def is_holdout_uuid(
-    uid: str,
-    *,
-    salt: str = "blood-bench-opencode-v1",
-    holdout_fraction: float = 0.005,
-) -> bool:
-    """Return True if `uid` hashes deterministically into the withheld holdout bucket."""
-    if not 0.0 < holdout_fraction < 1.0:
-        raise ValueError(f"holdout_fraction must be in (0, 1), got {holdout_fraction}")
-    digest = hashlib.sha256(f"{salt}:{uid}".encode("utf-8")).digest()
-    val = int.from_bytes(digest[:8], "big") / float(1 << 64)
-    return val < holdout_fraction
+class EmptySliceError(ValueError):
+    def __init__(self, funnel: Counter):
+        self.funnel = dict(funnel)
+        super().__init__("Insufficient train, holdout or action supervision: " + json.dumps(self.funnel, sort_keys=True))
 
 
-def _record_uid(rec: dict[str, Any]) -> str:
-    for key in ("uuid", "id", "trajectory_id"):
-        val = rec.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    raw = json.dumps(rec.get("messages") or rec, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
-def _extract_messages(rec: dict[str, Any]) -> list[dict[str, Any]]:
-    msgs = rec.get("messages") or rec.get("conversations") or []
-    if not isinstance(msgs, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for m in msgs:
-        if not isinstance(m, dict):
-            continue
-        role = str(m.get("role") or m.get("from") or "").strip().lower()
-        if role == "human":
-            role = "user"
-        elif role == "gpt":
-            role = "assistant"
-        if role not in ("system", "user", "assistant", "tool"):
-            continue
-        entry: dict[str, Any] = {
-            "role": role,
-            "content": "" if m.get("content") is None else str(m.get("content")),
-        }
-        if m.get("tool_calls"):
-            entry["tool_calls"] = m["tool_calls"]
-        if m.get("tool_call_id"):
-            entry["tool_call_id"] = str(m["tool_call_id"])
-        if m.get("name"):
-            entry["name"] = str(m["name"])
-        out.append(entry)
-    return out
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _has_blood_contamination(messages: list[dict[str, Any]]) -> bool:
-    for m in messages:
-        text = str(m.get("content") or "")
-        if _BLOOD_CONTAM_RE.search(text):
+def _question(rec: dict) -> str:
+    raw = rec.get("question") or next(
+        (m.get("content") for m in rec.get("messages", []) if m.get("role") == "user"), ""
+    )
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("missing_question")
+    return " ".join(unicodedata.normalize("NFKC", raw).casefold().split())
+
+
+def _has_blood_contamination(value: object) -> bool:
+    if isinstance(value, dict):
+        return any(_has_blood_contamination(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_blood_contamination(v) for v in value)
+    if isinstance(value, str):
+        if _BLOOD.search(value):
             return True
+        # Arguments are often JSON strings with escaped Unicode.
+        if value.lstrip().startswith(("{", "[")):
+            try:
+                return _has_blood_contamination(json.loads(value))
+            except json.JSONDecodeError:
+                pass
     return False
 
 
-def _uses_question_tool(messages: list[dict[str, Any]]) -> bool:
-    """Return True if a trajectory invokes OpenCode's `question` tool (not in Plan read-only palette)."""
-    for m in messages:
-        for tc in m.get("tool_calls") or []:
-            fn = tc.get("function") if isinstance(tc, dict) else None
-            if isinstance(fn, dict) and str(fn.get("name") or "").strip().lower() == "question":
-                return True
-        if str(m.get("name") or "").strip().lower() == "question":
-            return True
-        text = str(m.get("content") or "")
-        if "<function=question>" in text or '"name": "question"' in text or '"name":"question"' in text:
-            return True
-    return False
+def _action(call: dict, palette: dict, plan: bool, index: int) -> dict:
+    fn = call.get("function") or {}
+    name = str(fn.get("name", "")).strip().lower()
+    if plan and name in _MUTATIONS:
+        raise ValueError("plan_mutation")
+    args = fn.get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            raise ValueError("invalid_arguments") from None
+    if not isinstance(args, dict):
+        raise ValueError("invalid_arguments")
+    args = dict(args)
+    if name == "bash":
+        name = "shell"
+        args.pop("description", None)
+    if name not in palette:
+        raise ValueError("unsupported_tool")
+    if "filePath" in args:
+        if "path" in args:
+            raise ValueError("ambiguous_path")
+        args["path"] = args.pop("filePath")
+    schema = palette[name]
+    props = schema["properties"]
+    if set(args) - props.keys() or set(schema["required"]) - args.keys():
+        raise ValueError("invalid_arguments")
+    for key, value in args.items():
+        if props[key]["type"] == "integer":
+            if type(value) is not int or value < 1:
+                raise ValueError("invalid_arguments")
+        elif not isinstance(value, str) or (not value and key not in {"newString", "content"}):
+            raise ValueError("invalid_arguments")
+        elif re.search(r"</?(?:parameter|function|tool_call)\b", value):
+            raise ValueError("ambiguous_xml")
+    if "path" in args:
+        path = _WORKSPACE.sub("", args["path"]).removeprefix("/workspace/")
+        if not path or path.startswith("/") or ".." in PurePosixPath(path).parts or "\\" in path:
+            raise ValueError("invalid_path")
+        args["path"] = path
+    return {"id": str(call.get("id") or f"call_{index}"), "type": "function",
+            "function": {"name": name, "arguments": args}}
 
 
-def _matches_slice(rec: dict[str, Any], slice_name: str, subset: str) -> bool:
-    cat = str(rec.get("question_category") or "").strip().lower()
-    if slice_name == "opencode_plan":
-        return cat in PLAN_CATEGORIES or subset in PLAN_SUBSETS
-    if slice_name == "opencode_build":
-        return cat not in PLAN_CATEGORIES
-    if slice_name == "all":
-        return True
-    raise ValueError(f"Unsupported slice_name: {slice_name!r} (expected 'opencode_build', 'opencode_plan', or 'all')")
+def _valid_plan(text: str) -> bool:
+    plan = parse_plan_json(text) or {}
+    steps, files = plan.get("steps"), plan.get("files_to_modify")
+    return bool(isinstance(files, list) and files and all(isinstance(p, str) and p for p in files)
+                and isinstance(steps, list) and steps
+                and all(isinstance(s, dict) and isinstance(s.get("file"), str)
+                        and isinstance(s.get("summary"), str) and s["summary"].strip() for s in steps)
+                and {s["file"] for s in steps} == set(files)
+                and isinstance(plan.get("verification_cmd"), str) and plan["verification_cmd"].strip())
 
 
-def iter_local_jsonl(paths: Iterable[Path], *, subset: str = "local") -> Iterator[tuple[str, dict[str, Any]]]:
+def _trajectory(rec: dict, mode: str) -> tuple[list[dict], list[dict], int]:
+    plan = mode == PLAN
+    tools = OPENCODE_PLAN_TOOLS_NO_SKILL if plan else CONTROL_OPENCODE_TOOLS
+    palette = {t["function"]["name"]: t["function"]["parameters"] for t in tools}
+    # Discard upstream system instructions advertising tools absent from this harness.
+    system = ("Inspect the workspace with read-only tools. Return a plan-json object with "
+              "files_to_modify, steps (file and summary), and verification_cmd." if plan else
+              "Use the workspace tools to implement the requested changes. Use relative paths.")
+    messages = [{"role": "system", "content": system}]
+    pending = {}
+    names = []
+    for i, message in enumerate(rec["messages"]):
+        role = message.get("role")
+        value = message.get("content") or ""
+        if role == "system" and i == 0:
+            continue
+        if role == "tool":
+            for result in value if isinstance(value, list) else [value]:
+                cid = message.get("tool_call_id")
+                if isinstance(result, dict):
+                    cid = result.get("toolCallId", cid)
+                    result = result.get("output", result)
+                    if isinstance(result, dict) and "value" in result:
+                        result = result["value"]
+                if not cid and len(pending) == 1:
+                    cid = next(iter(pending))
+                if cid not in pending:
+                    raise ValueError("unmatched_tool_result")
+                messages.append({"role": "tool", "tool_call_id": cid, "name": pending.pop(cid),
+                                 "content": result if isinstance(result, str) else _canonical(result)})
+            continue
+        if pending or role not in ("user", "assistant") or not isinstance(value, str):
+            raise ValueError("invalid_turn_order")
+        if role == "assistant" and re.search(r"<(?:tool_call|function=)|\"name\"\s*:\s*\"(?:edit|write|bash|shell)\"", value, re.I):
+            raise ValueError("unstructured_action")
+        entry = {"role": role, "content": value}
+        for call in message.get("tool_calls") or []:
+            action = _action(call, palette, plan, len(names))
+            if role != "assistant" or action["id"] in pending:
+                raise ValueError("invalid_call")
+            names.append(action["function"]["name"])
+            pending[action["id"]] = names[-1]
+            entry.setdefault("tool_calls", []).append(action)
+        messages.append(entry)
+    if not names:
+        raise ValueError("no_actions")
+    if messages[1]["role"] != "user" or messages[-1]["role"] != "assistant":
+        raise ValueError("invalid_turn_order")
+    if plan and (pending or not _valid_plan(messages[-1]["content"])):
+        raise ValueError("missing_structured_plan")
+    if not plan and not set(names) & {"edit", "write", "shell"}:
+        raise ValueError("no_build_actions")
+    return messages, tools, len(names)
+
+
+def iter_local_jsonl(paths: Iterable[Path], *, subset: str = "local") -> Iterator[tuple[str, dict]]:
     for path in paths:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            yield subset, json.loads(line)
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.strip():
+                    yield subset, json.loads(line)
 
 
-def iter_hf_streaming(
-    *,
-    dataset_id: str = DEFAULT_DATASET_ID,
-    subsets: tuple[str, ...] = DEFAULT_SUBSETS,
-) -> Iterator[tuple[str, dict[str, Any]]]:
-    from datasets import load_dataset  # type: ignore[import-untyped]
-
+def iter_hf_streaming(*, dataset_id: str = DEFAULT_DATASET_ID, subsets: tuple[str, ...] = DEFAULT_SUBSETS,
+                      revision: str = DEFAULT_REVISION) -> Iterator[tuple[str, dict]]:
+    from datasets import load_dataset
     for subset in subsets:
-        ds = load_dataset(dataset_id, subset, split="train", streaming=True)
-        for row in ds:
+        for row in load_dataset(dataset_id, "default", split=subset, streaming=True, revision=revision):
             yield subset, dict(row)
 
 
 def export_opencode_slice(
-    records: Iterable[tuple[str, dict[str, Any]]],
-    *,
-    slice_name: str,
-    train_out: Path,
-    holdout_out: Path,
-    max_train: int = 2000,
-    max_holdout: int = 500,
-    holdout_fraction: float = 0.005,
-    max_chars: int = 24000,
-    salt: str = "blood-bench-opencode-v1",
-    exclude_question_tool: bool | None = None,
+    records: Iterable[tuple[str, dict[str, Any]]], *,
+    slice_name: str, train_out: Path, holdout_out: Path, tokenizer: Any,
+    max_train: int = 2000, max_holdout: int = 500, holdout_fraction: float = 0.005,
+    max_seq_len: int = 2048, salt: str = "blood-bench-opencode-v2",
 ) -> SliceSummary:
-    """Stream records into strictly disjoint `train_out` and `holdout_out` JSONL files."""
-    drop_question = (slice_name == "opencode_plan") if exclude_question_tool is None else exclude_question_tool
-    train_rows: list[dict[str, Any]] = []
-    holdout_rows: list[dict[str, Any]] = []
-    seen_uids: set[str] = set()
-    skipped_contam = 0
-    skipped_filter = 0
+    """Select deterministic variants from a common input population, independent of input order."""
+    if slice_name not in (BUILD, PLAN) or not 0 < holdout_fraction < 1:
+        raise ValueError("Invalid mode or holdout fraction")
+    if min(max_train, max_holdout, max_seq_len) <= 0 or train_out.resolve() == holdout_out.resolve():
+        raise ValueError("Require positive limits and separate output paths")
+    with tempfile.TemporaryFile(mode="w+b") as spool:
+        return _select(records, slice_name, train_out, holdout_out, tokenizer, max_train,
+                       max_holdout, holdout_fraction, max_seq_len, salt, spool)
 
+
+def _select(records, slice_name, train_out, holdout_out, tokenizer, max_train,
+            max_holdout, holdout_fraction, max_seq_len, salt, spool) -> SliceSummary:
+    # Keep only ranks and offsets in memory. Never execute upstream commands.
+    counts = Counter(eligible=0)
+    groups: dict[str, tuple[str, int]] = {}
+    planning_groups = set()
+    uids: dict[str, str] = {}
+    excluded: set[str] = set()
     for subset, rec in records:
-        if len(train_rows) >= max_train and len(holdout_rows) >= max_holdout:
-            break
-        uid = _record_uid(rec)
-        if uid in seen_uids:
+        counts["input"] += 1
+        try:
+            group = _hash(_question(rec))
+            uid = str(rec.get("uuid") or rec.get("id") or group)
+            other = uids.setdefault(uid, group)
+            if other != group:
+                excluded.update((other, group))
+                raise ValueError("ambiguous_uuid")
+            if _has_blood_contamination(rec):
+                excluded.add(group)
+                raise ValueError("blood_contamination")
+            mode = PLAN if str(rec.get("question_category", "")).strip().lower() in PLAN_CATEGORIES else BUILD
+            if mode == PLAN:
+                planning_groups.add(group)
+            if mode != slice_name:
+                counts["other_mode"] += 1
+                continue
+            messages, tools, actions = _trajectory(rec, mode)
+            item = {"id": uid, "uuid": uid, "family_id": group, "slice": mode, "subset": subset,
+                    "messages": messages, "tools": tools, "tool_calls": actions}
+            examples = supervised_turns(tokenizer, item, max_seq_len=max_seq_len)
+            item["max_tokens"] = max(len(p) + len(t) for p, t in examples)
+            item["supervised_tokens"] = sum(len(t) for _, t in examples)
+        except ValueError as exc:
+            reason = str(exc)
+            counts[reason if re.fullmatch(r"[a-z_]{1,45}", reason) else "render_error"] += 1
             continue
-        seen_uids.add(uid)
+        except (KeyError, TypeError, AttributeError, IndexError):
+            counts["malformed_row"] += 1
+            continue
+        counts["eligible"] += 1
+        # Rank after validation, so an invalid first variant cannot hide a good one.
+        data = json.dumps(item, ensure_ascii=False)
+        rank = _hash(data)
+        if group not in groups or rank < groups[group][0]:
+            groups[group] = rank, spool.tell()
+            spool.write(data.encode() + b"\n")
 
-        if not _matches_slice(rec, slice_name, subset):
-            skipped_filter += 1
+    counts["duplicate_variants"] = counts["eligible"] - len(groups)
+    outputs = {"train": [], "holdout": []}
+    for group in sorted(groups):
+        if group in excluded:
+            counts["excluded_group"] += 1
             continue
-        messages = _extract_messages(rec)
-        if len(messages) < 2 or not any(m["role"] == "assistant" for m in messages):
-            skipped_filter += 1
+        # Plan owns the entire question even if its variant is too long or
+        # rejected. Both exports must scan the same pinned source population.
+        if slice_name == BUILD and group in planning_groups:
+            counts["reserved_for_plan"] += 1
             continue
-        if drop_question and _uses_question_tool(messages):
-            skipped_filter += 1
+        bucket = int(_hash(f"{salt}:{group}")[:16], 16) / 2**64
+        split = "holdout" if bucket < holdout_fraction else "train"
+        if len(outputs[split]) >= (max_train if split == "train" else max_holdout):
+            counts["over_quota"] += 1
             continue
-        total_chars = sum(len(str(m.get("content") or "")) for m in messages)
-        if max_chars > 0 and total_chars > max_chars:
-            skipped_filter += 1
-            continue
-        if _has_blood_contamination(messages):
-            skipped_contam += 1
-            continue
-
-        in_holdout = is_holdout_uuid(uid, salt=salt, holdout_fraction=holdout_fraction)
-        normalized = {
-            "uuid": uid,
-            "split": "holdout" if in_holdout else "train",
-            "slice": slice_name,
-            "subset": subset,
-            "question_category": str(rec.get("question_category") or ""),
-            "complexity_level": str(rec.get("complexity_level") or ""),
-            "messages": messages,
-        }
-        if in_holdout:
-            if len(holdout_rows) < max_holdout:
-                holdout_rows.append(normalized)
-        else:
-            if len(train_rows) < max_train:
-                train_rows.append(normalized)
-
-    train_out.parent.mkdir(parents=True, exist_ok=True)
-    holdout_out.parent.mkdir(parents=True, exist_ok=True)
-    train_out.write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in train_rows),
-        encoding="utf-8",
-    )
-    holdout_out.write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in holdout_rows),
-        encoding="utf-8",
-    )
-    return SliceSummary(
-        slice_name=slice_name,
-        train_count=len(train_rows),
-        holdout_count=len(holdout_rows),
-        skipped_blood_contamination=skipped_contam,
-        skipped_filter=skipped_filter,
-        train_path=train_out,
-        holdout_path=holdout_out,
-        train_sha256=hashlib.sha256(train_out.read_bytes()).hexdigest(),
-        holdout_sha256=hashlib.sha256(holdout_out.read_bytes()).hexdigest(),
-    )
+        spool.seek(groups[group][1])
+        item = json.loads(spool.readline())
+        outputs[split].append(json.dumps({**item, "split": split}, ensure_ascii=False) + "\n")
+        counts[split] += 1
+        counts[split + "_actions"] += item["tool_calls"]
+    if any(not counts[k] for k in ("train", "holdout", "train_actions", "holdout_actions")):
+        raise EmptySliceError(counts)
+    for split, path in (("train", train_out), ("holdout", holdout_out)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(outputs[split]), encoding="utf-8", newline="\n")
+    return SliceSummary(slice_name, counts["train"], counts["holdout"], train_out, holdout_out,
+                        _hash("".join(outputs["train"])), _hash("".join(outputs["holdout"])), dict(counts))

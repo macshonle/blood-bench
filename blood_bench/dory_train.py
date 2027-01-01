@@ -44,6 +44,7 @@ from .dory_torch import (
     iter_lora_targets,
 )
 from .telemetry import RunTelemetryTracker
+from .supervision import supervised_turns
 
 VALID_ARMS: tuple[str, ...] = ("s0_snapshot", "s0", "o", "s0+o", "d", "s0+d", "o+d", "s0+o+d")
 
@@ -405,12 +406,8 @@ def train_dory_adapter(
             s_msgs = _student_messages_for_mode(rec["student_messages"], cfg.student_mode)
             target_text = str(rec["target_completion"])
         elif "messages" in rec:
-            raw_msgs = list(rec["messages"])
-            last_asst = max((i for i, m in enumerate(raw_msgs) if m.get("role") == "assistant"), default=-1)
-            if last_asst <= 0:
-                raise ValueError(f"OpenCode SFT record {rec.get('uuid')!r} has no assistant target turn")
-            s_msgs = raw_msgs[:last_asst]
-            target_text = str(raw_msgs[last_asst].get("content") or "")
+            student_examples.extend(supervised_turns(tokenizer, rec, max_seq_len=cfg.max_seq_len))
+            continue
         else:
             raise ValueError("Training record must contain either 'target_completion' or 'messages'")
         student_examples.append(
@@ -526,7 +523,7 @@ def train_dory_adapter(
 
     all_params = [p for g in param_groups for p in g["params"]]
     optimizer = torch.optim.AdamW(param_groups)
-    steps_per_epoch = max(1, math.ceil(len(records) / max(1, cfg.grad_accum)))
+    steps_per_epoch = max(1, math.ceil(len(student_examples) / max(1, cfg.grad_accum)))
     total_steps = max(1, cfg.epochs * steps_per_epoch)
     warmup_steps = int(total_steps * cfg.warmup_ratio)
 
@@ -543,7 +540,7 @@ def train_dory_adapter(
     global_step = 0
     for epoch in range(cfg.epochs):
         ep_t0 = time.perf_counter()
-        perm = torch.randperm(len(records), generator=torch.Generator().manual_seed(cfg.seed + epoch)).tolist()
+        perm = torch.randperm(len(student_examples), generator=torch.Generator().manual_seed(cfg.seed + epoch)).tolist()
         optimizer.zero_grad(set_to_none=True)
         ep_loss_sum = 0.0
         ep_kl_sum = 0.0
@@ -605,7 +602,7 @@ def train_dory_adapter(
                 accum_count = 0
                 global_step += 1
 
-        n_rec = len(records)
+        n_rec = len(student_examples)
         ep_row: dict[str, Any] = {
             "epoch": epoch + 1,
             "mean_loss": round(ep_loss_sum / n_rec, 5),
@@ -689,6 +686,7 @@ def train_dory_adapter(
         "out_path": str(cfg.out_path),
         "distill_path": str(cfg.distill_path),
         "distill_sha256": distill_sha256,
+        "supervised_turns": len(student_examples),
         "num_records": len(records),
         "loss": cfg.loss,
         "student_mode": cfg.student_mode,

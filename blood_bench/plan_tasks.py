@@ -24,6 +24,7 @@ from typing import Any
 
 from .catalog import TINY_ANCHOR_OPENCODE
 from .families import task_family_id
+from .control_tasks import CONTROL_OPENCODE_TOOLS
 from .opencode import (
     OPENCODE_TOOLS,
     ModelTurn,
@@ -40,7 +41,7 @@ OPENCODE_PLAN_TOOLS_WITH_SKILL: list[dict[str, Any]] = [
     t for t in OPENCODE_TOOLS if t["function"]["name"] in (READONLY_TOOL_NAMES | {"skill"})
 ]
 OPENCODE_PLAN_TOOLS_NO_SKILL: list[dict[str, Any]] = [
-    t for t in OPENCODE_TOOLS if t["function"]["name"] in READONLY_TOOL_NAMES
+    t for t in CONTROL_OPENCODE_TOOLS if t["function"]["name"] in READONLY_TOOL_NAMES
 ]
 
 _PLAN_FENCE_RE = re.compile(r"```(?:plan-json|json)\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
