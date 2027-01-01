@@ -118,6 +118,21 @@ def _has_blood_contamination(messages: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _uses_question_tool(messages: list[dict[str, Any]]) -> bool:
+    """Return True if a trajectory invokes OpenCode's `question` tool (not in Plan read-only palette)."""
+    for m in messages:
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if isinstance(fn, dict) and str(fn.get("name") or "").strip().lower() == "question":
+                return True
+        if str(m.get("name") or "").strip().lower() == "question":
+            return True
+        text = str(m.get("content") or "")
+        if "<function=question>" in text or '"name": "question"' in text or '"name":"question"' in text:
+            return True
+    return False
+
+
 def _matches_slice(rec: dict[str, Any], slice_name: str, subset: str) -> bool:
     cat = str(rec.get("question_category") or "").strip().lower()
     if slice_name == "opencode_plan":
@@ -161,8 +176,10 @@ def export_opencode_slice(
     holdout_fraction: float = 0.005,
     max_chars: int = 24000,
     salt: str = "blood-bench-opencode-v1",
+    exclude_question_tool: bool | None = None,
 ) -> SliceSummary:
     """Stream records into strictly disjoint `train_out` and `holdout_out` JSONL files."""
+    drop_question = (slice_name == "opencode_plan") if exclude_question_tool is None else exclude_question_tool
     train_rows: list[dict[str, Any]] = []
     holdout_rows: list[dict[str, Any]] = []
     seen_uids: set[str] = set()
@@ -182,6 +199,9 @@ def export_opencode_slice(
             continue
         messages = _extract_messages(rec)
         if len(messages) < 2 or not any(m["role"] == "assistant" for m in messages):
+            skipped_filter += 1
+            continue
+        if drop_question and _uses_question_tool(messages):
             skipped_filter += 1
             continue
         total_chars = sum(len(str(m.get("content") or "")) for m in messages)

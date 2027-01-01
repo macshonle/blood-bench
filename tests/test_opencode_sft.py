@@ -93,3 +93,35 @@ def test_opencode_plan_vs_build_slice_filtering(tmp_path: Path) -> None:
 
     assert plan_res.train_count + plan_res.holdout_count == 2
     assert build_res.train_count + build_res.holdout_count == 2
+
+
+def test_opencode_plan_excludes_question_tool_by_default(tmp_path: Path) -> None:
+    src = tmp_path / "plan_q.jsonl"
+    rows = [
+        _make_row("p-clean", category="planning_and_task_structuring", body="Plan refactor"),
+        {
+            "uuid": "p-question",
+            "question_category": "planning_and_task_structuring",
+            "complexity_level": "intermediate",
+            "messages": [
+                {"role": "user", "content": "Plan refactor"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "question", "arguments": "{}"}}
+                    ],
+                },
+            ],
+        },
+    ]
+    src.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    plan_res = export_opencode_slice(
+        iter_local_jsonl([src], subset="general"),
+        slice_name="opencode_plan",
+        train_out=tmp_path / "plan_q_tr.jsonl",
+        holdout_out=tmp_path / "plan_q_ho.jsonl",
+        holdout_fraction=0.001,
+    )
+    assert plan_res.train_count + plan_res.holdout_count == 1

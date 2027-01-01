@@ -193,14 +193,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_vplan = sub.add_parser(
         "verify-plan",
-        help="Verify the 8-task multi-file OpenCode Plan-mode suite (4 Blood + 4 Rust/Python)",
+        help="Verify the 12-task multi-file OpenCode Plan-mode suite (6 Blood + 6 Rust/Python)",
     )
     p_vplan.add_argument("--domain", choices=["blood", "control"], default=None)
     p_vplan.add_argument("--lang", choices=["blood", "rust", "python"], default=None)
 
     p_rplan = sub.add_parser(
         "run-plan",
-        help="Evaluate an endpoint on the 8-task deterministic read-only OpenCode Plan-mode benchmark",
+        help="Evaluate an endpoint on the 12-task deterministic read-only OpenCode Plan-mode benchmark",
     )
     p_rplan.add_argument("--base-url", required=True)
     p_rplan.add_argument("--model", required=True)

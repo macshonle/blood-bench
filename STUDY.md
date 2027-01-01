@@ -82,7 +82,7 @@ To test the information-theoretic capacity of Nemotron's **46.00 MiB** `S0` agai
 
 - **Build Harness (`blood_bench/opencode.py`):** Exact OpenCode tool palette (`read`, `grep`, `glob`, `edit` with `oldString`/`newString`, `write`, `shell`, `skill`) with 2,000-line / 50 KiB truncation. Evaluated on both Blood (`eval`, `confirm`) and the 8-task Rust/Python non-Blood control suite (`control_tasks.py`).
 - **Deterministic Plan-Mode Benchmark (`blood_bench/plan_tasks.py`, `run-plan` — Phase B):**
-  - **8 multi-file tasks (`4–6` files each, zero LLM-as-judge):** 4 Blood `v0.0.28` (`refinement-propagation`, `effect-wiring`, `fsm-verify`, `anti-rust-migration`) + 4 Non-Blood Control (2 Rust: `error-propagation`, `trait-filter`; 2 Python: `cache-invalidation`, `rate-limit-burst`).
+  - **12 multi-file tasks (`4–6` files each, zero hint comments, zero LLM-as-judge):** 6 Blood `v0.0.28` (`refinement-propagation`, `effect-wiring`, `fsm-verify`, `anti-rust-migration`, `recoverable-check`, `mut-ownership-slice`) + 6 Non-Blood Control (3 Rust: `error-propagation`, `trait-filter`, `concurrent-counter`; 3 Python: `cache-invalidation`, `rate-limit-burst`, `tx-rollback`).
   - **Read-only tool guardrails (`OPENCODE_PLAN_TOOLS`):** Exposes only `read`, `grep`, `glob` (plus optional `skill`); any attempted `edit`/`write`/`shell` is blocked and recorded as a `mutation_violation`.
   - **6-axis deterministic rubric on fenced ```` ```plan-json ````:** `no_mutations` (hard gate), `grounded_exploration`, `file_localization_f1` (penalizing distractors and protected tests), `symbol_recall`, `constraint_recall`, and `step_order_and_verify`.
   - **End-to-end `plan → build` handoff:** Feeds any planner's output (Luna, Frozen local, `D_opencode_plan`, `S0_blood + D_opencode_plan`) into a builder (`S0_blood + D_opencode_build`) to measure downstream `pass@1` lift and builder turns saved.
@@ -147,7 +147,7 @@ Compute is split cleanly across three machines so every variable is controlled w
 3. **Looped `recurrent_bridge` `D` & `S0 + D`:** Train `d_bridge_r4` (`1.80M`, `lora_lr=1e-4`, 2–3 epochs) and `s0+d_bridge_r4` (`3.96M`) / `s0+d_bridge_r8` (`5.76M`), evaluating `eval` (15 tasks, tracking `ALGO_PSEUDOCODE` lift) and `k=1` vs. `k=4` pass stability.
 
 ### Phase B — Dory OpenCode `plan` vs. `build` Swappable PEFTs (Razer 4090 16 GB)
-1. Implement `blood_bench/plan_tasks.py` + `run-plan` (8 deterministic multi-file tasks: 4 Blood + 4 Rust/Python) and baseline `gpt-6-luna` and Frozen Dory.
+1. Implement `blood_bench/plan_tasks.py` + `run-plan` (12 deterministic multi-file tasks: 6 Blood + 6 Rust/Python, zero hint comments) and baseline `gpt-6-luna` and Frozen Dory.
 2. Export Dory-length-safe (`--max-chars 6800`) `opencode_plan` and `opencode_build` slices from `nvidia/Nemotron-SFT-OpenCode-v1`.
 3. Train `d_opencode_plan` and `d_opencode_build` (`recurrent_bridge, r=4`, `1.80M`), run the **2×2 double-dissociation matrix**, and benchmark **`S0_blood + D_opencode_plan` $\to$ `S0_blood + D_opencode_build`** hot-swapping on one frozen Dory instance.
 

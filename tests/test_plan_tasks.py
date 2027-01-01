@@ -1,11 +1,13 @@
-"""Unit tests for the deterministic 8-task OpenCode Plan-mode benchmark (`blood_bench.plan_tasks`)."""
+"""Unit tests for the deterministic 12-task OpenCode Plan-mode benchmark (`blood_bench.plan_tasks`)."""
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from blood_bench.cli import main as cli_main
+from blood_bench.control_tasks import ALL_CONTROL_TASKS
 from blood_bench.opencode import ModelTurn
 from blood_bench.plan_tasks import (
     ALL_PLAN_TASKS,
@@ -17,18 +19,37 @@ from blood_bench.plan_tasks import (
 )
 from blood_bench.schema import ContextMode
 
+_HINT_COMMENT_RE = re.compile(
+    r"(?im)(?://|#|/\*)\s*(?:TODO|FIXME|BUG|HACK|XXX|Distractor|Unrelated)\b"
+)
+
 
 def test_plan_catalog_counts_and_all_reference_plans_score_perfect() -> None:
-    assert len(ALL_PLAN_TASKS) == 8
-    assert len(get_plan_tasks(domain="blood")) == 4
-    assert len(get_plan_tasks(domain="control")) == 4
-    assert len(get_plan_tasks(language="rust")) == 2
-    assert len(get_plan_tasks(language="python")) == 2
+    assert len(ALL_PLAN_TASKS) == 12
+    assert len(get_plan_tasks(domain="blood")) == 6
+    assert len(get_plan_tasks(domain="control")) == 6
+    assert len(get_plan_tasks(language="rust")) == 3
+    assert len(get_plan_tasks(language="python")) == 3
 
     for task in ALL_PLAN_TASKS:
         ok, score, diag = verify_plan_task(task)
         assert ok, f"{task.id} reference plan failed: {diag}"
         assert score == 1.0
+
+
+def test_no_todo_bug_or_distractor_hint_comments_in_plan_or_control_starters() -> None:
+    """Guard against benchmark-author hint comments leaking the bug location or fix."""
+    for task in ALL_PLAN_TASKS:
+        entries = task.files.items() if isinstance(task.files, dict) else task.files
+        for rel_path, content in entries:
+            m = _HINT_COMMENT_RE.search(content)
+            assert m is None, f"Hint comment {m.group(0)!r} found in {task.id}:{rel_path}"
+
+    for task in ALL_CONTROL_TASKS:
+        entries = task.files.items() if isinstance(task.files, dict) else task.files
+        for rel_path, content in entries:
+            m = _HINT_COMMENT_RE.search(content)
+            assert m is None, f"Hint comment {m.group(0)!r} found in {task.id}:{rel_path}"
 
 
 def test_plan_mode_blocks_mutating_tools_and_fails_on_violation() -> None:
@@ -106,6 +127,47 @@ def test_plan_grader_penalizes_protected_files_wrong_order_and_missing_reads() -
     assert res.step_order_ok is False
     assert res.grounded_exploration < 0.5
     assert res.passed is False
+
+
+def test_tightened_constraint_regexes_reject_vague_false_positives() -> None:
+    """Verify tightened constraint patterns do not pass on vague one-word summaries."""
+    by_id = {t.id: t for t in ALL_PLAN_TASKS}
+
+    anti_rust = by_id["plan-blood-anti-rust-migration"]
+    vague_anti_rust = {
+        **anti_rust.reference_plan,
+        "steps": [
+            {"file": "util.blood", "summary": "Clean up accumulator syntax."},
+            {"file": "runner.blood", "summary": "Call the helper cleanly."},
+        ],
+        "constraints": ["Use idiomatic syntax without extra mutability.", "Do not touch tests."],
+    }
+    res_ar = grade_plan(
+        anti_rust,
+        "```plan-json\n" + json.dumps(vague_anti_rust) + "\n```",
+        explored_files=set(anti_rust.required_reads),
+        mutation_violations=0,
+        workspace_unchanged=True,
+    )
+    assert res_ar.constraint_recall < 0.5
+
+    rs_filter = by_id["plan-rs-trait-filter"]
+    vague_rs = {
+        **rs_filter.reference_plan,
+        "steps": [
+            {"file": "src/filter.rs", "summary": "Update the filter file."},
+            {"file": "src/pipeline.rs", "summary": "Update the pipeline file."},
+        ],
+        "constraints": ["Keep filtering fast.", "Keep tests unchanged."],
+    }
+    res_rs = grade_plan(
+        rs_filter,
+        "```plan-json\n" + json.dumps(vague_rs) + "\n```",
+        explored_files=set(rs_filter.required_reads),
+        mutation_violations=0,
+        workspace_unchanged=True,
+    )
+    assert res_rs.constraint_recall < 0.5
 
 
 def test_cli_verify_plan_succeeds() -> None:

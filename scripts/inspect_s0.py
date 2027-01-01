@@ -29,42 +29,47 @@ if str(REPO_ROOT) not in sys.path:
 from blood_bench.dory_server import load_safetensors_with_meta
 
 
-def _extract_state_tensors(path: Path, component: str = "auto") -> tuple[dict[str, np.ndarray], dict[str, str]]:
+def _extract_state_tensors(path: Path, component: str = "auto") -> tuple[dict[str, np.ndarray], dict[str, str], str]:
     raw_map, meta = load_safetensors_with_meta(path)
     kind = meta.get("adapter_kind", "")
+
+    has_s0 = any(k.startswith("s0.") and len(shape) == 3 for k, (shape, _) in raw_map.items())
+    has_off = any(k.startswith("s_offset.") and len(shape) == 3 for k, (shape, _) in raw_map.items())
+    resolved = component
+    if component == "auto":
+        if has_s0:
+            resolved = "s0"
+        elif has_off:
+            resolved = "s_offset"
+        else:
+            resolved = kind or "state"
 
     selected: dict[str, np.ndarray] = {}
     for k, (shape, buf) in raw_map.items():
         if len(shape) != 3:
             continue
-        if component == "s0":
-            if kind == "bundle":
-                if not k.startswith("s0."):
-                    continue
-                site = k[len("s0.") :]
-            else:
-                site = k
-        elif component == "s_offset":
-            if kind == "bundle":
-                if not k.startswith("s_offset."):
-                    continue
-                site = k[len("s_offset.") :]
-            else:
-                site = k
+        if k.startswith("lora."):
+            continue
+        if resolved == "s0" and has_s0:
+            if not k.startswith("s0."):
+                continue
+            site = k[len("s0.") :]
+        elif resolved == "s_offset" and has_off:
+            if not k.startswith("s_offset."):
+                continue
+            site = k[len("s_offset.") :]
         else:
             if k.startswith("s0."):
                 site = k[len("s0.") :]
             elif k.startswith("s_offset."):
                 site = k[len("s_offset.") :]
-            elif k.startswith("lora."):
-                continue
             else:
                 site = k
         selected[site] = np.frombuffer(buf, dtype=np.float32).reshape(shape).copy()
 
     if not selected:
         raise ValueError(f"No 3D state tensors found in {path} (component={component!r}, adapter_kind={kind!r})")
-    return selected, meta
+    return selected, meta, resolved
 
 
 def _site_sort_key(name: str) -> tuple[str, int, str]:
@@ -162,10 +167,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", help="Emit JSON instead of a Markdown table")
     args = ap.parse_args(argv)
 
-    tensors, meta = _extract_state_tensors(args.adapter, component=args.component)
+    tensors, meta, resolved = _extract_state_tensors(args.adapter, component=args.component)
     comp_tensors: dict[str, np.ndarray] = {}
     if args.compare is not None:
-        comp_tensors, _ = _extract_state_tensors(args.compare, component=args.component)
+        comp_tensors, _, _ = _extract_state_tensors(args.compare, component=args.component)
 
     sites = sorted(tensors.keys(), key=_site_sort_key)
     rows: dict[str, dict[str, Any]] = {}
@@ -176,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
     total_frob = math.sqrt(sum(float(np.sum(t * t)) for t in tensors.values()))
     summary: dict[str, Any] = {
         "adapter": str(args.adapter),
+        "component": resolved,
         "compare": str(args.compare) if args.compare else None,
         "metadata": meta,
         "num_sites": len(sites),
@@ -198,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     print(
-        f"# State Adapter Inspection: {args.adapter.name}\n"
+        f"# State Adapter Inspection: {args.adapter.name} (component: {resolved})\n"
         f"Sites: {summary['num_sites']} | Params: {total_params:,} FP32 ({summary['fp32_mib']} MiB) | "
         f"Total ||S||_F: {summary['total_frob']}"
     )

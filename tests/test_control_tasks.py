@@ -45,8 +45,7 @@ class ControlTasksTests(unittest.TestCase):
                                     "path": "eviction.py",
                                     "oldString": (
                                         "    def touch(self, key: str) -> None:\n"
-                                        "        self._order[key] = None\n"
-                                        "        # BUG: does not move existing key to the MRU end"
+                                        "        self._order[key] = None"
                                     ),
                                     "newString": (
                                         "    def touch(self, key: str) -> None:\n"

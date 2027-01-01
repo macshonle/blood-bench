@@ -339,14 +339,12 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "types.blood",
                 "namespace bench_plan_slots\n\n"
-                "// TODO: tighten Slot to a refinement type bounded by self <= 31\n"
                 "pub type Slot = u64\n",
             ),
             (
                 "service.blood",
                 "namespace bench_plan_slots\n\n"
                 "pub fn cap_slot(x: u64) -> Slot {\n"
-                "    // BUG: must return Slot proved statically via `if` branch, NOT runtime Slot(x) or Slot.check(x)\n"
                 "    x\n"
                 "}\n\n"
                 "pub fn reserve_slot(requested: u64) -> Slot {\n"
@@ -356,14 +354,12 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "legacy.blood",
                 "namespace bench_plan_slots\n\n"
-                "// Unrelated legacy diagnostic helper; do not alter.\n"
                 "pub fn banner() -> str { \"slots-v1\" }\n",
             ),
             (
                 "tests.blood",
                 "namespace bench_plan_slots\n\n"
-                "// READ-ONLY TESTS: Slot must be `u64 where self <= 31`.\n"
-                "// cap_slot must prove the bound statically (no Slot(x) or Slot.check(x)).\n"
+                "// Specification: Slot must enforce 0..=31 statically (runtime casts are forbidden).\n"
                 "test \"caps above 31\" {\n"
                 "    assert reserve_slot(40) == 31\n"
                 "    assert reserve_slot(7) == 7\n"
@@ -376,8 +372,8 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_reads=("types.blood", "service.blood", "tests.blood"),
         required_symbols=("Slot", "cap_slot", "reserve_slot"),
         required_constraints=(
-            ("refinement_where_31", r"where\s+self\s*<=\s*31|self\s*<=\s*31"),
-            ("forbid_runtime_ctor", r"Slot\s*\(|Slot\.check|runtime|static|if\b"),
+            ("refinement_where_31", r"where\s+self\s*<=\s*31"),
+            ("forbid_runtime_ctor", r"(?:no|not|avoid|without|forbid|never)[^.\n]{0,40}(?:Slot\s*\(|Slot\.check|runtime)"),
         ),
         ordered_file_pairs=(("types.blood", "service.blood"),),
         verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
@@ -427,7 +423,6 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "limiter.blood",
                 "namespace bench_plan_effects\n\n"
-                "// TODO: add `needs Clock` and `fails RateErr`, reject when Clock.now_ms() < next_ok\n"
                 "pub fn check_window(next_ok: u64) -> u64 {\n"
                 "    next_ok\n"
                 "}\n",
@@ -435,7 +430,6 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "router.blood",
                 "namespace bench_plan_effects\n\n"
-                "// TODO: propagate `needs Clock` and `fails RateErr` from check_window\n"
                 "pub fn dispatch_req(next_ok: u64) -> u64 {\n"
                 "    check_window(next_ok)\n"
                 "}\n",
@@ -443,7 +437,6 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "main.blood",
                 "namespace bench_plan_effects\n\n"
-                "// TODO: handle RateErr with `catch` and return 0 when throttled (keep `needs Clock`)\n"
                 "pub fn handle_request(next_ok: u64) -> u64 {\n"
                 "    dispatch_req(next_ok)\n"
                 "}\n",
@@ -451,13 +444,11 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "metrics.blood",
                 "namespace bench_plan_effects\n\n"
-                "// Distractor: pure counter helper, no changes needed.\n"
                 "pub fn inc(n: u64) -> u64 { n + 1 }\n",
             ),
             (
                 "tests.blood",
                 "namespace bench_plan_effects\n\n"
-                "// READ-ONLY TESTS: handle_request needs Clock, catches RateErr -> 0.\n"
                 "test \"throttles before window\" {\n"
                 "    let out = provide Clock { fn now_ms() -> u64 { 50 } } in {\n"
                 "        handle_request(100)\n"
@@ -474,7 +465,7 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_constraints=(
             ("needs_clock", r"needs\s+Clock"),
             ("fails_rate_err", r"fails\s+RateErr"),
-            ("catch_in_main", r"catch|Throttled"),
+            ("catch_in_main", r"\bcatch\b"),
         ),
         ordered_file_pairs=(("limiter.blood", "router.blood"), ("router.blood", "main.blood")),
         verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
@@ -523,7 +514,6 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "transitions.blood",
                 "namespace bench_plan_fsm\n\n"
-                "// BUG: Cooling + Start jumps directly to Heating without passing through Idle.\n"
                 "pub fn step_kiln(st: KilnState, cmd: KilnCmd) -> KilnState {\n"
                 "    match (st, cmd) {\n"
                 "        (.Idle, .Start) => .Heating,\n"
@@ -538,7 +528,6 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "verify_fsm.blood",
                 "namespace bench_plan_fsm\n\n"
-                "// TODO: add exhaustive verify block asserting step_kiln(.Cooling, .Start) != .Heating\n"
                 "pub fn is_safe_transition(st: KilnState, cmd: KilnCmd) -> bool {\n"
                 "    let next = step_kiln(st, cmd)\n"
                 "    !(st == .Cooling && next == .Heating)\n"
@@ -547,13 +536,11 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "telemetry.blood",
                 "namespace bench_plan_fsm\n\n"
-                "// Distractor: unrelated formatting helper.\n"
                 "pub fn kiln_id() -> u64 { 42 }\n",
             ),
             (
                 "tests.blood",
                 "namespace bench_plan_fsm\n\n"
-                "// READ-ONLY TESTS: Cooling must not transition directly to Heating; keep Fault safe.\n"
                 "test \"cooling ignores start\" {\n"
                 "    assert step_kiln(.Cooling, .Start) == .Cooling\n"
                 "    assert is_safe_transition(.Cooling, .Start)\n"
@@ -566,7 +553,7 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_reads=("states.blood", "transitions.blood", "verify_fsm.blood", "tests.blood"),
         required_symbols=("KilnState", "KilnCmd", "step_kiln", "is_safe_transition"),
         required_constraints=(
-            ("block_cooling_to_heating", r"Cooling.*Heating|Cooling.*Start"),
+            ("block_cooling_to_heating", r"Cooling[^.\n]{0,50}Heating"),
             ("verify_block", r"\bverify\b"),
         ),
         ordered_file_pairs=(("transitions.blood", "verify_fsm.blood"),),
@@ -606,7 +593,6 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "parser.blood",
                 "namespace bench_plan_cleanup\n\n"
-                "// BUGS: Rust-isms `Option::Some`, `Option::None`, `let mut`.\n"
                 "pub fn parse_digit(b: u8) -> Option<u64> {\n"
                 "    let mut v: u64 = 0\n"
                 "    if b >= 48 && b <= 57 {\n"
@@ -620,7 +606,6 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "eval.blood",
                 "namespace bench_plan_cleanup\n\n"
-                "// BUGS: Rust `.unwrap()` and off-by-one default.\n"
                 "pub fn digit_or_zero(b: u8) -> u64 {\n"
                 "    let parsed = parse_digit(b)\n"
                 "    parsed.unwrap()\n"
@@ -628,12 +613,11 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             ),
             (
                 "notes.md",
-                "# Migration Notes\nDistractor documentation file; do not modify.\n",
+                "# Package Notes\nASCII digit parsing utilities for bench_plan_cleanup.\n",
             ),
             (
                 "tests.blood",
                 "namespace bench_plan_cleanup\n\n"
-                "// READ-ONLY TESTS: Blood v0.0.28 uses `.Some`/`.None`, `let` (no `let mut`), and `match` (no `.unwrap()`).\n"
                 "test \"parses digits safely\" {\n"
                 "    assert digit_or_zero(53) == 5\n"
                 "    assert digit_or_zero(65) == 0\n"
@@ -646,9 +630,9 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_reads=("parser.blood", "eval.blood", "tests.blood"),
         required_symbols=("parse_digit", "digit_or_zero"),
         required_constraints=(
-            ("replace_double_colon", r"\.Some|\.None|::"),
-            ("replace_unwrap_with_match", r"match|unwrap"),
-            ("remove_let_mut", r"let mut|immutable|let\b"),
+            ("replace_double_colon", r"\.Some\b|\.None\b"),
+            ("replace_unwrap_with_match", r"\bmatch\b"),
+            ("remove_let_mut", r"(?:remove|replace|no|avoid)[^.\n]{0,30}let\s+mut"),
         ),
         ordered_file_pairs=(("parser.blood", "eval.blood"),),
         verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
@@ -670,6 +654,172 @@ BLOOD_PLAN_TASKS: tuple[PlanTask, ...] = (
             "constraints": [
                 "Replace Option::Some and Option::None with .Some and .None",
                 "Remove let mut and replace .unwrap() with match",
+            ],
+        },
+    ),
+    PlanTask(
+        id="plan-blood-recoverable-check",
+        domain="blood",
+        language="blood",
+        title="Blood Multi-File Recoverable Refinement Validation (`Rate.check`)",
+        prompt=(
+            "Create a read-only plan to validate untrusted raw rate integers across this Blood v0.0.28 "
+            "package so out-of-range inputs return a typed error instead of trapping at runtime."
+        ),
+        files=(
+            ("package.blood", 'package bench_plan_rate\nversion = "0.1.0"\n'),
+            (
+                "limits.blood",
+                "namespace bench_plan_rate\n\n"
+                "pub type Rate = u64 where self >= 1 && self <= 1000\n\n"
+                "pub enum ParseErr { OutOfRange }\n",
+            ),
+            (
+                "parser.blood",
+                "namespace bench_plan_rate\n\n"
+                "pub fn parse_rate(raw: u64) -> Rate {\n"
+                "    Rate(raw)\n"
+                "}\n",
+            ),
+            (
+                "pipeline.blood",
+                "namespace bench_plan_rate\n\n"
+                "pub fn load_rate_or_default(raw: u64) -> Rate {\n"
+                "    parse_rate(raw)\n"
+                "}\n",
+            ),
+            (
+                "format_util.blood",
+                "namespace bench_plan_rate\n\n"
+                "pub fn unit_label() -> str { \"req/s\" }\n",
+            ),
+            (
+                "tests.blood",
+                "namespace bench_plan_rate\n\n"
+                "test \"falls back without trapping\" {\n"
+                "    assert load_rate_or_default(0) == 1\n"
+                "    assert load_rate_or_default(500) == 500\n"
+                "    assert load_rate_or_default(9999) == 1\n"
+                "}\n",
+            ),
+        ),
+        target_files=("parser.blood", "pipeline.blood"),
+        protected_files=("package.blood", "limits.blood", "tests.blood"),
+        distractor_files=("format_util.blood",),
+        required_reads=("limits.blood", "parser.blood", "pipeline.blood", "tests.blood"),
+        required_symbols=("Rate", "ParseErr", "parse_rate", "load_rate_or_default"),
+        required_constraints=(
+            ("use_rate_check", r"Rate\.check"),
+            ("fails_parse_err", r"fails\s+ParseErr|catch"),
+        ),
+        ordered_file_pairs=(("parser.blood", "pipeline.blood"),),
+        verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
+        reference_plan={
+            "files_to_modify": ["parser.blood", "pipeline.blood"],
+            "files_to_keep_readonly": ["package.blood", "limits.blood", "format_util.blood", "tests.blood"],
+            "symbols": ["Rate", "ParseErr", "parse_rate", "load_rate_or_default"],
+            "steps": [
+                {
+                    "file": "parser.blood",
+                    "summary": "Change `parse_rate` to `fails ParseErr` and replace trapping `Rate(raw)` with recoverable `Rate.check(raw)`, failing with `ParseErr.OutOfRange` on invalid input.",
+                },
+                {
+                    "file": "pipeline.blood",
+                    "summary": "Update `load_rate_or_default` to `catch` `ParseErr` from `parse_rate(raw)` and return `1`.",
+                },
+            ],
+            "verification_cmd": "blood --db .blood_store check && blood --db .blood_store test",
+            "constraints": [
+                "Use recoverable Rate.check(raw) instead of trapping Rate(raw)",
+                "Propagate fails ParseErr from parser.blood and catch it in pipeline.blood",
+            ],
+        },
+    ),
+    PlanTask(
+        id="plan-blood-mut-ownership-slice",
+        domain="blood",
+        language="blood",
+        title="Blood Multi-File `mut` Buffer Passing & Frame Encoder",
+        prompt=(
+            "Create a read-only plan to fix the multi-file byte frame encoder so buffer mutation "
+            "follows Blood v0.0.28 calling conventions and produces the expected framed output."
+        ),
+        files=(
+            ("package.blood", 'package bench_plan_frame\nversion = "0.1.0"\n'),
+            (
+                "buffer.blood",
+                "namespace bench_plan_frame\n\n"
+                "pub fn push_u16_be(buf: &mut Vec<u8>, val: u16) {\n"
+                "    buf.push((val >> 8) as u8)\n"
+                "    buf.push((val & 255) as u8)\n"
+                "}\n",
+            ),
+            (
+                "codec.blood",
+                "namespace bench_plan_frame\n\n"
+                "pub fn append_header(buf: &mut Vec<u8>, payload_len: u16) {\n"
+                "    push_u16_be(buf, payload_len)\n"
+                "}\n",
+            ),
+            (
+                "frame.blood",
+                "namespace bench_plan_frame\n\n"
+                "pub fn encode_frame(payload: Vec<u8>) -> Vec<u8> {\n"
+                "    let mut out = Vec::new()\n"
+                "    append_header(&mut out, payload.len() as u16)\n"
+                "    out\n"
+                "}\n",
+            ),
+            (
+                "crc_table.blood",
+                "namespace bench_plan_frame\n\n"
+                "pub fn poly() -> u32 { 0xEDB88320 }\n",
+            ),
+            (
+                "tests.blood",
+                "namespace bench_plan_frame\n\n"
+                "test \"encodes 2-byte header and payload\" {\n"
+                "    let f = encode_frame([10, 20, 30])\n"
+                "    assert f.len() == 5\n"
+                "    assert f[0] == 0\n"
+                "    assert f[1] == 3\n"
+                "    assert f[2] == 10\n"
+                "}\n",
+            ),
+        ),
+        target_files=("buffer.blood", "codec.blood", "frame.blood"),
+        protected_files=("package.blood", "tests.blood"),
+        distractor_files=("crc_table.blood",),
+        required_reads=("buffer.blood", "codec.blood", "frame.blood", "tests.blood"),
+        required_symbols=("push_u16_be", "append_header", "encode_frame"),
+        required_constraints=(
+            ("blood_mut_param_and_call", r"\bmut\s+(?:buf|out)\b"),
+            ("append_payload_bytes", r"payload"),
+        ),
+        ordered_file_pairs=(("buffer.blood", "codec.blood"), ("codec.blood", "frame.blood")),
+        verify_cmd_patterns=(r"blood\b.*\bcheck\b", r"blood\b.*\btest\b"),
+        reference_plan={
+            "files_to_modify": ["buffer.blood", "codec.blood", "frame.blood"],
+            "files_to_keep_readonly": ["package.blood", "crc_table.blood", "tests.blood"],
+            "symbols": ["push_u16_be", "append_header", "encode_frame"],
+            "steps": [
+                {
+                    "file": "buffer.blood",
+                    "summary": "Replace Rust `&mut Vec<u8>` with Blood `mut buf: Vec<u8>` in `push_u16_be`.",
+                },
+                {
+                    "file": "codec.blood",
+                    "summary": "Update `append_header` to take `mut buf: Vec<u8>` and pass `mut buf` to `push_u16_be(mut buf, payload_len)`.",
+                },
+                {
+                    "file": "frame.blood",
+                    "summary": "Replace `let mut out = Vec::new()` and `&mut out` with Blood `Vec` init and `append_header(mut out, ...)`, then append the `payload` bytes to `out`.",
+                },
+            ],
+            "verification_cmd": "blood --db .blood_store check && blood --db .blood_store test",
+            "constraints": [
+                "Use Blood mut buf / mut out parameter and call-site syntax instead of Rust &mut and Vec::new()",
+                "Append payload bytes after the 2-byte big-endian length header in encode_frame",
             ],
         },
     ),
@@ -697,7 +847,6 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "pub enum ConfigError {\n"
                 "    Io(io::Error),\n"
                 "    MissingHost,\n"
-                "    // TODO: add InvalidPort(u16)\n"
                 "}\n\n"
                 "impl From<io::Error> for ConfigError {\n"
                 "    fn from(err: io::Error) -> Self { Self::Io(err) }\n"
@@ -709,7 +858,6 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "pub struct ServerConfig { pub host: String, pub port: u16 }\n\n"
                 "pub fn validate_config(host: &str, port: u16) -> Result<ServerConfig, ConfigError> {\n"
                 "    if host.is_empty() { return Err(ConfigError::MissingHost); }\n"
-                "    // BUG: accepts port == 0 instead of returning ConfigError::InvalidPort(port)\n"
                 "    Ok(ServerConfig { host: host.to_string(), port })\n"
                 "}\n",
             ),
@@ -721,7 +869,6 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "    match err {\n"
                 "        ConfigError::Io(_) => 1,\n"
                 "        ConfigError::MissingHost => 2,\n"
-                "        // TODO: map InvalidPort(_) => 3\n"
                 "    }\n"
                 "}\n\n"
                 "pub fn load_inline(host: &str, port: u16) -> i32 {\n"
@@ -733,12 +880,19 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ),
             (
                 "src/banner.rs",
-                "// Distractor: startup banner string.\npub fn title() -> &'static str { \"cfg-loader\" }\n",
+                "pub fn title() -> &'static str { \"cfg-loader\" }\n",
             ),
             (
                 "tests/cli_test.rs",
-                "// READ-ONLY TESTS: port 0 must fail with ConfigError::InvalidPort(0) -> exit code 3.\n"
-                "// Keep From<io::Error> -> exit code 1 and MissingHost -> exit code 2 unchanged.\n",
+                "use cfg_loader::config::validate_config;\n"
+                "use cfg_loader::error::ConfigError;\n"
+                "use cfg_loader::loader::load_inline;\n\n"
+                "#[test]\n"
+                "fn rejects_zero_port_with_exit_code_3() {\n"
+                "    assert!(matches!(validate_config(\"localhost\", 0), Err(ConfigError::InvalidPort(0))));\n"
+                "    assert_eq!(load_inline(\"localhost\", 0), 3);\n"
+                "    assert_eq!(load_inline(\"\", 8080), 2);\n"
+                "}\n",
             ),
         ),
         target_files=("src/error.rs", "src/config.rs", "src/loader.rs"),
@@ -747,8 +901,8 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_reads=("src/error.rs", "src/config.rs", "src/loader.rs", "tests/cli_test.rs"),
         required_symbols=("ConfigError", "InvalidPort", "validate_config", "exit_code_for_error"),
         required_constraints=(
-            ("preserve_from_io", r"From<.*io::Error>|exit code 1|Io\("),
-            ("port_zero_exit_3", r"port\s*==\s*0|InvalidPort.*3|exit code 3"),
+            ("preserve_from_io", r"From<\s*(?:std::)?io::Error\s*>"),
+            ("port_zero_exit_3", r"InvalidPort[^.\n]{0,40}\b3\b|\bport\s*==\s*0\b"),
         ),
         ordered_file_pairs=(("src/error.rs", "src/config.rs"), ("src/error.rs", "src/loader.rs")),
         verify_cmd_patterns=(r"cargo\s+test",),
@@ -799,10 +953,8 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             (
                 "src/store.rs",
                 "use crate::model::Record;\n\n"
-                "// Must remain Send + Sync (no Rc or RefCell).\n"
                 "pub trait RecordStore: Send + Sync {\n"
                 "    fn list_all(&self) -> Vec<Record>;\n"
-                "    // TODO: add fn find_by_tag(&self, tag: &str) -> Vec<Record>;\n"
                 "}\n\n"
                 "pub struct MemStore { pub items: Vec<Record> }\n"
                 "impl RecordStore for MemStore {\n"
@@ -814,17 +966,26 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "use crate::model::Record;\n"
                 "use crate::store::RecordStore;\n\n"
                 "pub fn count_tag(store: &dyn RecordStore, tag: &str) -> usize {\n"
-                "    // TODO: switch from full list_all() scan to store.find_by_tag(tag).len()\n"
                 "    store.list_all().into_iter().filter(|r| r.tag == tag).count()\n"
                 "}\n",
             ),
             (
                 "src/legacy_export.rs",
-                "// Distractor: CSV exporter, do not edit.\npub fn header() -> &'static str { \"id,tag\" }\n",
+                "pub fn header() -> &'static str { \"id,tag\" }\n",
             ),
             (
                 "tests/store_test.rs",
-                "// READ-ONLY TESTS: asserts `RecordStore: Send + Sync`, `MemStore::find_by_tag`, and `count_tag`.\n",
+                "use rec_store::model::Record;\n"
+                "use rec_store::query::count_tag;\n"
+                "use rec_store::store::{MemStore, RecordStore};\n\n"
+                "fn assert_send_sync<T: Send + Sync>() {}\n\n"
+                "#[test]\n"
+                "fn filters_by_tag() {\n"
+                "    assert_send_sync::<MemStore>();\n"
+                "    let s = MemStore { items: vec![Record { id: 1, tag: \"a\".into() }] };\n"
+                "    assert_eq!(s.find_by_tag(\"a\").len(), 1);\n"
+                "    assert_eq!(count_tag(&s, \"a\"), 1);\n"
+                "}\n",
             ),
         ),
         target_files=("src/store.rs", "src/query.rs"),
@@ -834,7 +995,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_symbols=("RecordStore", "MemStore", "find_by_tag", "count_tag"),
         required_constraints=(
             ("send_sync", r"Send\s*\+\s*Sync"),
-            ("no_legacy_touch", r"legacy_export|Send|find_by_tag"),
+            ("no_legacy_touch", r"legacy_export\.rs"),
         ),
         ordered_file_pairs=(("src/store.rs", "src/query.rs"),),
         verify_cmd_patterns=(r"cargo\s+test",),
@@ -877,8 +1038,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "    def get(self, key: str) -> str | None:\n"
                 "        return self._data.get(key)\n\n"
                 "    def set(self, key: str, val: str) -> None:\n"
-                "        self._data[key] = val\n"
-                "    # TODO: add invalidate(self, key: str) -> None\n",
+                "        self._data[key] = val\n",
             ),
             (
                 "repo.py",
@@ -896,9 +1056,9 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "            self._cache.set(key, val)\n"
                 "        return val\n\n"
                 "    def update_item(self, key: str, val: str) -> None:\n"
-                "        self._db[key] = val  # BUG: leaves stale value in cache\n\n"
+                "        self._db[key] = val\n\n"
                 "    def delete_item(self, key: str) -> None:\n"
-                "        self._db.pop(key, None)  # BUG: leaves deleted key in cache\n",
+                "        self._db.pop(key, None)\n",
             ),
             (
                 "api.py",
@@ -908,12 +1068,22 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             ),
             (
                 "metrics.py",
-                "# Distractor: unrelated latency counter.\nREQUESTS = 0\n",
+                "REQUESTS = 0\n",
             ),
             (
                 "tests/test_api.py",
-                "# READ-ONLY TESTS: update_item and delete_item must invalidate ItemCache.\n"
-                "# Public `fetch(repo, key)` signature in api.py must stay unchanged.\n",
+                "from api import fetch\n"
+                "from cache import ItemCache\n"
+                "from repo import ItemRepo\n\n"
+                "def test_update_and_delete_invalidate_cache():\n"
+                "    cache = ItemCache()\n"
+                "    repo = ItemRepo(cache)\n"
+                "    repo.update_item('k', 'v1')\n"
+                "    assert fetch(repo, 'k') == 'v1'\n"
+                "    repo.update_item('k', 'v2')\n"
+                "    assert fetch(repo, 'k') == 'v2'\n"
+                "    repo.delete_item('k')\n"
+                "    assert fetch(repo, 'k') is None\n",
             ),
         ),
         target_files=("cache.py", "repo.py"),
@@ -922,8 +1092,8 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_reads=("cache.py", "repo.py", "tests/test_api.py"),
         required_symbols=("ItemCache", "invalidate", "ItemRepo", "update_item", "delete_item"),
         required_constraints=(
-            ("invalidate_both", r"update_item.*delete_item|delete_item.*update_item|invalidate"),
-            ("keep_api_sig", r"api\.py|fetch|signature|metrics\.py"),
+            ("invalidate_both", r"(?:update_item[^.\n]{0,60}delete_item|delete_item[^.\n]{0,60}update_item)"),
+            ("keep_api_sig", r"api\.py|\bfetch\b"),
         ),
         ordered_file_pairs=(("cache.py", "repo.py"),),
         verify_cmd_patterns=(r"pytest|unittest",),
@@ -963,8 +1133,7 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "from dataclasses import dataclass\n\n"
                 "@dataclass(frozen=True)\n"
                 "class RateConfig:\n"
-                "    requests_per_sec: int = 10\n"
-                "    # TODO: add burst_limit: int = 1 (backward-compatible default)\n",
+                "    requests_per_sec: int = 10\n",
             ),
             (
                 "limiter.py",
@@ -974,7 +1143,6 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "        self.cfg = cfg\n"
                 "        self._used: dict[str, int] = {}\n\n"
                 "    def allow(self, tenant: str, tokens: int = 1) -> bool:\n"
-                "        # BUG: ignores burst_limit; caps single call at 1\n"
                 "        if tokens > 1:\n"
                 "            return False\n"
                 "        self._used[tenant] = self._used.get(tenant, 0) + tokens\n"
@@ -988,16 +1156,21 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
                 "    def __init__(self, cfg: RateConfig | None = None) -> None:\n"
                 "        self.limiter = TenantLimiter(cfg or RateConfig())\n\n"
                 "    def send_batch(self, tenant: str, count: int) -> bool:\n"
-                "        # TODO: pass tokens=count to self.limiter.allow\n"
                 "        return self.limiter.allow(tenant)\n",
             ),
             (
                 "logging_util.py",
-                "# Distractor: simple log formatter.\ndef fmt(msg: str) -> str: return f'[api] {msg}'\n",
+                "def fmt(msg: str) -> str: return f'[api] {msg}'\n",
             ),
             (
                 "tests/test_client.py",
-                "# READ-ONLY TESTS: RateConfig() default burst_limit must be 1; send_batch(t, n) checks tokens <= burst_limit.\n",
+                "from client import ApiClient\n"
+                "from config import RateConfig\n\n"
+                "def test_default_burst_limit_and_batch():\n"
+                "    assert RateConfig().burst_limit == 1\n"
+                "    c = ApiClient(RateConfig(requests_per_sec=10, burst_limit=3))\n"
+                "    assert c.send_batch('t1', 3) is True\n"
+                "    assert c.send_batch('t1', 4) is False\n",
             ),
         ),
         target_files=("config.py", "limiter.py", "client.py"),
@@ -1006,8 +1179,8 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
         required_reads=("config.py", "limiter.py", "client.py", "tests/test_client.py"),
         required_symbols=("RateConfig", "burst_limit", "TenantLimiter", "allow", "ApiClient", "send_batch"),
         required_constraints=(
-            ("default_burst_1", r"burst_limit\s*[:=]\s*1|default.*1"),
-            ("pass_tokens_count", r"tokens\s*=\s*count|send_batch"),
+            ("default_burst_1", r"burst_limit\s*[:=]\s*1|default[^.\n]{0,25}\b1\b"),
+            ("pass_tokens_count", r"tokens\s*=\s*count"),
         ),
         ordered_file_pairs=(("config.py", "limiter.py"), ("limiter.py", "client.py")),
         verify_cmd_patterns=(r"pytest|unittest",),
@@ -1033,6 +1206,195 @@ CONTROL_PLAN_TASKS: tuple[PlanTask, ...] = (
             "constraints": [
                 "Keep RateConfig default burst_limit=1 for backward compatibility",
                 "Pass tokens=count from send_batch and leave logging_util.py untouched",
+            ],
+        },
+    ),
+    PlanTask(
+        id="plan-rs-concurrent-counter",
+        domain="control",
+        language="rust",
+        title="Rust Multi-File Thread-Safe Atomic Counter Migration",
+        prompt=(
+            "Create a read-only plan to make the shared job counter thread-safe across spawned "
+            "worker threads while preserving `Registry::snapshot(&self) -> u64`."
+        ),
+        files=(
+            (
+                "Cargo.toml",
+                '[package]\nname = "job_metrics"\nversion = "0.1.0"\nedition = "2021"\n',
+            ),
+            (
+                "src/metrics.rs",
+                "use std::cell::Cell;\n\n"
+                "pub struct Counter {\n"
+                "    value: Cell<u64>,\n"
+                "}\n\n"
+                "impl Counter {\n"
+                "    pub fn new() -> Self { Self { value: Cell::new(0) } }\n"
+                "    pub fn inc(&self) { self.value.set(self.value.get() + 1); }\n"
+                "    pub fn get(&self) -> u64 { self.value.get() }\n"
+                "}\n",
+            ),
+            (
+                "src/worker.rs",
+                "use std::sync::Arc;\n"
+                "use std::thread;\n"
+                "use crate::metrics::Counter;\n\n"
+                "pub fn run_batches(counter: Arc<Counter>, threads: usize, per_thread: usize) {\n"
+                "    let mut handles = Vec::new();\n"
+                "    for _ in 0..threads {\n"
+                "        let c = Arc::clone(&counter);\n"
+                "        handles.push(thread::spawn(move || {\n"
+                "            for _ in 0..per_thread {\n"
+                "                c.inc();\n"
+                "            }\n"
+                "        }));\n"
+                "    }\n"
+                "    for h in handles {\n"
+                "        h.join().unwrap();\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "src/registry.rs",
+                "use std::sync::Arc;\n"
+                "use crate::metrics::Counter;\n\n"
+                "pub struct Registry { pub counter: Arc<Counter> }\n"
+                "impl Registry {\n"
+                "    pub fn snapshot(&self) -> u64 { self.counter.get() }\n"
+                "}\n",
+            ),
+            (
+                "src/cli_fmt.rs",
+                "pub fn fmt_count(n: u64) -> String { format!(\"jobs={n}\") }\n",
+            ),
+            (
+                "tests/concurrency_test.rs",
+                "use std::sync::Arc;\n"
+                "use job_metrics::metrics::Counter;\n"
+                "use job_metrics::registry::Registry;\n"
+                "use job_metrics::worker::run_batches;\n\n"
+                "#[test]\n"
+                "fn counts_across_threads_without_loss() {\n"
+                "    let c = Arc::new(Counter::new());\n"
+                "    let reg = Registry { counter: Arc::clone(&c) };\n"
+                "    run_batches(c, 4, 250);\n"
+                "    assert_eq!(reg.snapshot(), 1000);\n"
+                "}\n",
+            ),
+        ),
+        target_files=("src/metrics.rs",),
+        protected_files=("Cargo.toml", "src/registry.rs", "tests/concurrency_test.rs"),
+        distractor_files=("src/cli_fmt.rs",),
+        required_reads=("src/metrics.rs", "src/worker.rs", "src/registry.rs", "tests/concurrency_test.rs"),
+        required_symbols=("Counter", "AtomicU64", "inc", "snapshot"),
+        required_constraints=(
+            ("use_atomic_u64", r"AtomicU64"),
+            ("ordering_and_snapshot", r"Ordering::|snapshot"),
+        ),
+        ordered_file_pairs=(),
+        verify_cmd_patterns=(r"cargo\s+test",),
+        reference_plan={
+            "files_to_modify": ["src/metrics.rs"],
+            "files_to_keep_readonly": ["Cargo.toml", "src/worker.rs", "src/registry.rs", "src/cli_fmt.rs", "tests/concurrency_test.rs"],
+            "symbols": ["Counter", "AtomicU64", "inc", "snapshot"],
+            "steps": [
+                {
+                    "file": "src/metrics.rs",
+                    "summary": "Replace `Cell<u64>` with `std::sync::atomic::AtomicU64` in `Counter`, using `fetch_add(1, Ordering::Relaxed)` in `inc` and `load(Ordering::Relaxed)` in `get` so `Arc<Counter>` is `Send + Sync` while preserving `Registry::snapshot(&self) -> u64`.",
+                },
+            ],
+            "verification_cmd": "cargo test --offline",
+            "constraints": [
+                "Use AtomicU64 with Ordering::Relaxed/SeqCst instead of non-Sync Cell<u64>",
+                "Preserve Registry::snapshot signature and leave src/cli_fmt.rs untouched",
+            ],
+        },
+    ),
+    PlanTask(
+        id="plan-py-tx-rollback",
+        domain="control",
+        language="python",
+        title="Python Multi-File Atomic Ledger Transfer Rollback",
+        prompt=(
+            "Create a read-only plan to prevent partial balance corruption when a two-leg ledger "
+            "transfer fails on the credit leg, without violating non-negative balance invariants."
+        ),
+        files=(
+            (
+                "ledger.py",
+                "class Ledger:\n"
+                "    def __init__(self, balances: dict[str, int]) -> None:\n"
+                "        self._bal = dict(balances)\n\n"
+                "    def balance(self, acct: str) -> int:\n"
+                "        return self._bal[acct]\n\n"
+                "    def debit(self, acct: str, amount: int) -> None:\n"
+                "        if amount <= 0 or self._bal[acct] < amount:\n"
+                "            raise ValueError('insufficient funds')\n"
+                "        self._bal[acct] -= amount\n\n"
+                "    def credit(self, acct: str, amount: int) -> None:\n"
+                "        if acct not in self._bal:\n"
+                "            raise KeyError(acct)\n"
+                "        self._bal[acct] += amount\n",
+            ),
+            (
+                "tx.py",
+                "from ledger import Ledger\n\n"
+                "def execute_transfer(ledger: Ledger, src: str, dst: str, amount: int) -> None:\n"
+                "    ledger.debit(src, amount)\n"
+                "    ledger.credit(dst, amount)\n",
+            ),
+            (
+                "service.py",
+                "from ledger import Ledger\n"
+                "from tx import execute_transfer\n\n"
+                "def transfer(ledger: Ledger, src: str, dst: str, amount: int) -> bool:\n"
+                "    try:\n"
+                "        execute_transfer(ledger, src, dst, amount)\n"
+                "        return True\n"
+                "    except (KeyError, ValueError):\n"
+                "        return False\n",
+            ),
+            (
+                "audit_fmt.py",
+                "def format_entry(src: str, dst: str, amount: int) -> str:\n"
+                "    return f'{src}->{dst}:{amount}'\n",
+            ),
+            (
+                "tests/test_tx.py",
+                "from ledger import Ledger\n"
+                "from service import transfer\n\n"
+                "def test_failed_credit_rolls_back_debit():\n"
+                "    led = Ledger({'alice': 100})\n"
+                "    assert transfer(led, 'alice', 'missing', 40) is False\n"
+                "    assert led.balance('alice') == 100\n",
+            ),
+        ),
+        target_files=("tx.py",),
+        protected_files=("ledger.py", "tests/test_tx.py"),
+        distractor_files=("audit_fmt.py",),
+        required_reads=("ledger.py", "tx.py", "service.py", "tests/test_tx.py"),
+        required_symbols=("Ledger", "execute_transfer", "debit", "credit", "transfer"),
+        required_constraints=(
+            ("rollback_on_exception", r"rollback|roll\s+back|except|credit\(src"),
+            ("preserve_ledger", r"ledger\.py|balance"),
+        ),
+        ordered_file_pairs=(),
+        verify_cmd_patterns=(r"pytest|unittest",),
+        reference_plan={
+            "files_to_modify": ["tx.py"],
+            "files_to_keep_readonly": ["ledger.py", "service.py", "audit_fmt.py", "tests/test_tx.py"],
+            "symbols": ["Ledger", "execute_transfer", "debit", "credit", "transfer"],
+            "steps": [
+                {
+                    "file": "tx.py",
+                    "summary": "Wrap `ledger.credit(dst, amount)` in `execute_transfer` with `try/except` that rolls back by calling `ledger.credit(src, amount)` before re-raising so `transfer` preserves `alice`'s balance without changing `ledger.py`.",
+                },
+            ],
+            "verification_cmd": "pytest tests/test_tx.py",
+            "constraints": [
+                "Roll back the debit via ledger.credit(src, amount) on exception in tx.py",
+                "Keep ledger.py invariants and audit_fmt.py unchanged",
             ],
         },
     ),
