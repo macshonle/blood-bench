@@ -1,25 +1,28 @@
-"""Non-Blood Rust & Python OpenCode control mini-suite (8 tasks: 4 Python + 4 Rust).
+"""Non-Blood Rust and Python tasks for the OpenCode control condition.
 
-Used for the 2x2 double-dissociation control:
-- `D_opencode` (trained on non-Blood OpenCode trajectories) should boost these tasks.
-- `O_blood` (unplugged) leaves them unchanged; plugged-in bleed can be measured directly.
-All tasks start with buggy multi-file codebases so surgical `read`/`grep`/`edit`/`shell`
-discipline is exercised under the exact same OpenCode tool loop as `blood-bench`.
+Each project has protected tests. Seven multi-module projects also have
+held-back checks that run only in an independent grading workspace.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import re
 import sys
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .families import task_family_id
+from .control_fixtures import (
+    PYTHON_HARD_TASKS,
+    RUST_HARD_TASKS,
+    ControlTask,
+    cargo_toml as _cargo_toml,
+)
+from .control_replacements import RUST_REPLACEMENTS
 from .opencode import (
     OPENCODE_TOOLS,
     ModelTurn,
@@ -50,36 +53,10 @@ for _tool in CONTROL_OPENCODE_TOOLS:
         _fn["parameters"]["properties"]["pattern"]["description"] = "Glob relative to the workspace root."
 
 
-@dataclass(frozen=True)
-class ControlTask:
-    """One self-contained non-Blood OpenCode task (Python or Rust)."""
-
-    id: str
-    language: str  # "python" | "rust"
-    title: str
-    prompt: str
-    files: tuple[tuple[str, str], ...]
-    protected_files: tuple[str, ...]
-    test_command: tuple[str, ...]
-    reference_files: tuple[tuple[str, str], ...]
-    family_id: str = field(init=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "family_id", task_family_id(self.id))
-
-
-def _cargo_toml(name: str) -> str:
-    return (
-        "[package]\n"
-        f'name = "{name}"\n'
-        'version = "0.1.0"\n'
-        'edition = "2021"\n'
-    )
-
-
-PYTHON_CONTROL_TASKS: tuple[ControlTask, ...] = (
+_PYTHON_BASE_TASKS: tuple[ControlTask, ...] = (
     ControlTask(
         id="ctrl-py-lru-cache",
+        starter_failure="FAIL: test_get_promotes_recency",
         language="python",
         title="Bounded LRU Cache (recency + overwrite + peek)",
         prompt=(
@@ -224,6 +201,7 @@ PYTHON_CONTROL_TASKS: tuple[ControlTask, ...] = (
     ),
     ControlTask(
         id="ctrl-py-semver-range",
+        starter_failure="FAIL: test_caret_major_and_zero",
         language="python",
         title="SemVer Caret & Tilde Range Matcher",
         prompt=(
@@ -356,6 +334,7 @@ PYTHON_CONTROL_TASKS: tuple[ControlTask, ...] = (
     ),
     ControlTask(
         id="ctrl-py-interval-merge",
+        starter_failure="FAIL: test_merge_touching_and_empty",
         language="python",
         title="Half-Open Interval Merge & Subtraction",
         prompt=(
@@ -464,6 +443,7 @@ PYTHON_CONTROL_TASKS: tuple[ControlTask, ...] = (
     ),
     ControlTask(
         id="ctrl-py-ini-parser",
+        starter_failure="FAIL: test_chained_interpolation",
         language="python",
         title="INI Parser with Quoted `#` & `${key}` Interpolation",
         prompt=(
@@ -584,9 +564,12 @@ PYTHON_CONTROL_TASKS: tuple[ControlTask, ...] = (
 )
 
 
-RUST_CONTROL_TASKS: tuple[ControlTask, ...] = (
+# Retain the original graders and their training exclusions. These three
+# share algorithm families with Blood, so exclude them from active Control.
+REGRESSION_CONTROL_TASKS: tuple[ControlTask, ...] = (
     ControlTask(
         id="ctrl-rs-ring-buffer",
+        starter_failure="test overwrite_evicts_oldest ... FAILED",
         language="rust",
         title="Rust Fixed-Capacity RingBuffer<T>",
         prompt=(
@@ -713,6 +696,7 @@ RUST_CONTROL_TASKS: tuple[ControlTask, ...] = (
     ),
     ControlTask(
         id="ctrl-rs-rle-codec",
+        starter_failure="test long_run_splits_at_255 ... FAILED",
         language="rust",
         title="Rust Byte Run-Length Codec (chunking + error handling)",
         prompt=(
@@ -836,6 +820,7 @@ RUST_CONTROL_TASKS: tuple[ControlTask, ...] = (
     ),
     ControlTask(
         id="ctrl-rs-topo-deps",
+        starter_failure="test detects_cycle ... FAILED",
         language="rust",
         title="Rust Lexicographical Topological Sort",
         prompt=(
@@ -943,8 +928,12 @@ RUST_CONTROL_TASKS: tuple[ControlTask, ...] = (
             ),
         ),
     ),
+)
+
+_RUST_BASE_TASKS: tuple[ControlTask, ...] = (
     ControlTask(
         id="ctrl-rs-glob-match",
+        starter_failure="test char_classes_and_ranges ... FAILED",
         language="rust",
         title="Rust Glob Matcher (`*`, `?`, `[a-z]` classes)",
         prompt=(
@@ -1042,24 +1031,54 @@ RUST_CONTROL_TASKS: tuple[ControlTask, ...] = (
     ),
 )
 
-ALL_CONTROL_TASKS: tuple[ControlTask, ...] = PYTHON_CONTROL_TASKS + RUST_CONTROL_TASKS
+PYTHON_CONTROL_TASKS = _PYTHON_BASE_TASKS + PYTHON_HARD_TASKS
+RUST_CONTROL_TASKS = _RUST_BASE_TASKS + RUST_REPLACEMENTS + RUST_HARD_TASKS
+HARD_CONTROL_TASKS = PYTHON_HARD_TASKS + RUST_HARD_TASKS
+ALL_CONTROL_TASKS = _PYTHON_BASE_TASKS + _RUST_BASE_TASKS + RUST_REPLACEMENTS + HARD_CONTROL_TASKS
 
 
 def get_control_tasks(language: str | None = None) -> list[ControlTask]:
-    """Return all 8 control tasks, optionally filtered to 'python' or 'rust'."""
+    """Return all control tasks, optionally filtered to 'python' or 'rust'."""
     if language is None:
         return list(ALL_CONTROL_TASKS)
     return [t for t in ALL_CONTROL_TASKS if t.language == language]
 
 
-def grade_control_workspace(task: ControlTask, root: Path, *, timeout_s: float = 60.0) -> GradeResult:
-    """Run the task's deterministic test suite inside `root`."""
-    out = run_cmd(task.test_command, cwd=root, timeout_s=timeout_s)
-    diag = "" if out.ok else "\n".join(p for p in (out.stdout.strip(), out.stderr.strip()) if p)
+def _grade_control_files(
+    task: ControlTask, files: dict[str, str], *, timeout_s: float, include_hidden: bool = True,
+) -> GradeResult:
+    """Run only declared sources and pristine tests, without inherited build artifacts."""
+    clean = dict(task.files)
+    for name in clean.keys() - set(task.protected_files):
+        if name not in files:
+            return GradeResult(task.id, False, None, None, f"Missing source: {name}", 0)
+        clean[name] = files[name]
+    if include_hidden and task.hidden_tests:
+        if task.language == "python":
+            clean["tests/test_hidden.py"] = task.hidden_tests
+        else:
+            clean["tests/integration.rs"] += "\nmod held_back {\n" + task.hidden_tests + "\n}\n"
+
+    with tempfile.TemporaryDirectory(prefix="ctrl_grade_") as tmp:
+        grading = OpenCodeWorkspace(Path(tmp), files=clean)
+        out = run_cmd(task.test_command, cwd=grading.root, timeout_s=timeout_s)
+
+    # A successful exit before discovery or during a test is not a passing run.
+    tests = "\n".join(text for name, text in clean.items() if name.startswith("tests/"))
+    if task.language == "python":
+        expected = re.findall(r"def (test_\w+)\(", tests)
+        passed = re.findall(r"^(\w+) \(.+\) \.\.\. ok$", out.stderr, re.MULTILINE)
+    else:
+        expected = re.findall(r"#\[test\]\s*fn (\w+)\(", tests)
+        passed = re.findall(r"^test (?:held_back::)?(\w+) \.\.\. ok$", out.stdout, re.MULTILINE)
+    ok = out.ok and bool(expected) and set(expected) <= set(passed)
+    diag = "" if ok else "\n".join(p for p in (out.stdout.strip(), out.stderr.strip()) if p)
+    if out.ok and not ok:
+        diag = f"Missing passing test results: {sorted(set(expected) - set(passed))}\n{diag}"
     return GradeResult(
         task_id=task.id,
-        check_ok=out.ok,
-        test_ok=out.ok,
+        check_ok=ok,
+        test_ok=ok,
         negative_rejects_ok=None,
         interface_ok=None,
         diagnostic=diag,
@@ -1067,21 +1086,27 @@ def grade_control_workspace(task: ControlTask, root: Path, *, timeout_s: float =
     )
 
 
+def grade_control_workspace(task: ControlTask, root: Path, *, timeout_s: float = 60.0) -> GradeResult:
+    """Export the candidate from root without installing hidden checks there."""
+    workspace = OpenCodeWorkspace(root, files={}, protected_files=frozenset(task.protected_files))
+    files, _ = workspace.submission(dict(task.files))
+    return _grade_control_files(task, files, timeout_s=timeout_s)
+
+
 def verify_control_task(task: ControlTask, *, timeout_s: float = 60.0) -> tuple[bool, bool, str]:
-    """Verify (starter_fails, reference_passes, diagnostic) in an isolated temp workspace."""
-    with tempfile.TemporaryDirectory(prefix=f"ctrl_verify_{task.id}_") as tmp:
-        root = Path(tmp)
-        ws = OpenCodeWorkspace(
-            root,
-            files=dict(task.files),
-            protected_files=frozenset(task.protected_files),
-        )
-        starter_grade = grade_control_workspace(task, ws.root, timeout_s=timeout_s)
-        for rel_path, content in task.reference_files:
-            dest = ws._resolve_safe(rel_path)
-            dest.write_text(content, encoding="utf-8")
-        ref_grade = grade_control_workspace(task, ws.root, timeout_s=timeout_s)
-        return (not starter_grade.passed), ref_grade.passed, ref_grade.diagnostic
+    """Return (starter and no-op fail as intended, reference passes, diagnostic)."""
+    files = dict(task.files)
+    starter = _grade_control_files(task, files, include_hidden=False, timeout_s=timeout_s)
+    reference = _grade_control_files(task, files | dict(task.reference_files), timeout_s=timeout_s)
+    noop = evaluate_control_task(
+        task, model="no-op", turn_fn=lambda *_: ModelTurn("", []), max_turns=1, timeout_s=timeout_s,
+    ).attempts[0].grade
+    errors = [
+        f"{label} did not fail on {task.starter_failure!r}:\n{grade.diagnostic}"
+        for label, grade in (("starter", starter), ("no-op", noop))
+        if grade.passed or task.starter_failure not in grade.diagnostic
+    ]
+    return not errors, reference.passed, "\n".join([*errors, reference.diagnostic]).strip()
 
 
 def build_control_messages(task: ControlTask) -> list[dict[str, Any]]:
@@ -1112,9 +1137,7 @@ def evaluate_control_task(
 ) -> TaskRun:
     """Run the OpenCode multi-turn tool loop on one non-Blood control task."""
     def grade(files: dict[str, str]) -> GradeResult:
-        with tempfile.TemporaryDirectory(prefix="ctrl_grade_") as clean:
-            grading = OpenCodeWorkspace(Path(clean), files=files)
-            return grade_control_workspace(task, grading.root, timeout_s=timeout_s)
+        return _grade_control_files(task, files, timeout_s=timeout_s)
 
     return evaluate_build(
         task, messages=build_control_messages(task), model=model, turn_fn=turn_fn,

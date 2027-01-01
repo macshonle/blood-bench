@@ -189,13 +189,13 @@ def main(argv: list[str] | None = None) -> int:
 
     p_vctrl = sub.add_parser(
         "verify-control",
-        help="Verify the 8-task non-Blood Rust/Python OpenCode control suite (starter fails, ref passes)",
+        help="Verify the 12-task non-Blood Rust/Python OpenCode control suite (starter and no-op fail, ref passes)",
     )
     p_vctrl.add_argument("--lang", choices=["python", "rust"], default=None)
 
     p_rctrl = sub.add_parser(
         "run-control",
-        help="Evaluate an endpoint on the 8-task non-Blood Rust/Python OpenCode control suite",
+        help="Evaluate an endpoint on the 12-task non-Blood Rust/Python OpenCode control suite",
     )
     p_rctrl.add_argument("--base-url", required=True)
     p_rctrl.add_argument("--model", required=True)
@@ -411,9 +411,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "check-overlap":
+        from .catalog import check_control_overlap
         from .runner import _distill_text
 
         collisions = check_train_eval_overlap(args.ngram)
+        control_hits = check_control_overlap(args.ngram)
         heldout = heldout_family_ids()
         packs = args.pack or [p for p in (Path("runs/distill_v3_lang.jsonl"), Path("runs/distill_v3_mixed.jsonl")) if p.is_file()]
         for pack in packs:
@@ -426,12 +428,15 @@ def main(argv: list[str] | None = None) -> int:
             collisions.extend(check_records_eval_overlap(
                 [(r["id"], _distill_text(r)) for r in rows], max(12, args.ngram)))
             print(f"Checked {len(rows)} records in {pack}")
-        if collisions:
+        if collisions or control_hits:
+            for control, task, span in control_hits:
+                print(f"OVERLAP control={control} other={task}: {span}", file=sys.stderr)
             for tr, ev, span in collisions:
                 print(f"OVERLAP train={tr} heldout={ev}: {span}", file=sys.stderr)
             return 1
         excluded = [t.id for t in get_tasks(Split.TRAIN) if t.family_id in heldout]
         print(f"Quarantined catalog families: {', '.join(excluded)}")
+        print("OK: active Control tasks share no family, literal or normalized hits with Blood or Plan.")
         print(f"OK: no literal or normalized hits in eligible training data against eval, confirm, Plan or Control "
               f"({args.ngram} words for prompts, {max(12, args.ngram)} for artifacts).")
         return 0
@@ -831,10 +836,10 @@ def main(argv: list[str] | None = None) -> int:
             starter_failed, ref_passed, diag = verify_control_task(task)
             if starter_failed and ref_passed:
                 passed += 1
-                print(f"PASS  {task.id:24s}  ({task.language})")
+                print(f"PASS  {task.id:24s}  ({task.language})  starter and no-op failed, reference passed")
             else:
                 print(
-                    f"FAIL  {task.id:24s}  starter_failed={starter_failed} ref_passed={ref_passed}\n{diag}",
+                    f"FAIL  {task.id:24s}  starter_and_noop_failed={starter_failed} ref_passed={ref_passed}\n{diag}",
                     file=sys.stderr,
                 )
         print(f"\nVerified {passed}/{len(tasks)} control tasks.")

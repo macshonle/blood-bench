@@ -1,32 +1,36 @@
-"""Tests for the 8-task non-Blood Rust & Python OpenCode control mini-suite."""
+"""Tests for non-Blood Rust and Python OpenCode control projects."""
 
 from __future__ import annotations
 
 import json
+import re
 import unittest
+from dataclasses import replace
 
+import pytest
+
+from blood_bench.catalog import check_control_overlap, check_records_eval_overlap, get_tasks
 from blood_bench.control_tasks import (
     ALL_CONTROL_TASKS,
+    HARD_CONTROL_TASKS,
+    REGRESSION_CONTROL_TASKS,
+    build_control_messages,
     evaluate_control_task,
     get_control_tasks,
+    grade_control_workspace,
     verify_control_task,
 )
-from blood_bench.opencode import ModelTurn
+from blood_bench.opencode import ModelTurn, OpenCodeWorkspace
+from blood_bench.plan_tasks import get_plan_tasks
 
 
 class ControlTasksTests(unittest.TestCase):
     def test_catalog_counts_and_unique_ids(self) -> None:
-        self.assertEqual(len(ALL_CONTROL_TASKS), 8)
-        self.assertEqual(len(get_control_tasks("python")), 4)
-        self.assertEqual(len(get_control_tasks("rust")), 4)
+        self.assertEqual(len(ALL_CONTROL_TASKS), 12)
+        self.assertEqual(len(get_control_tasks("python")), 6)
+        self.assertEqual(len(get_control_tasks("rust")), 6)
         ids = [t.id for t in ALL_CONTROL_TASKS]
         self.assertEqual(len(ids), len(set(ids)))
-
-    def test_python_control_tasks_starter_fails_and_ref_passes(self) -> None:
-        for task in get_control_tasks("python"):
-            starter_failed, ref_passed, diag = verify_control_task(task)
-            self.assertTrue(starter_failed, f"{task.id}: starter unexpectedly passed")
-            self.assertTrue(ref_passed, f"{task.id}: reference failed:\n{diag}")
 
     def test_evaluate_control_task_surgical_edit_loop(self) -> None:
         task = get_control_tasks("python")[0]  # ctrl-py-lru-cache
@@ -129,9 +133,90 @@ if __name__ == "__main__":
     unittest.main()
 
 
+@pytest.mark.parametrize("task", ALL_CONTROL_TASKS, ids=lambda t: t.id)
+def test_starter_and_noop_fail_intended_assertion_reference_passes(task):
+    assert dict(task.reference_files).keys() <= dict(task.files).keys() - set(task.protected_files)
+    rejected, passed, diag = verify_control_task(task)
+    assert rejected and passed, diag
+
+
+def test_verification_rejects_unrelated_failures_and_missing_test_results(tmp_path):
+    task = get_control_tasks("python")[0]
+    broken = replace(task, files=tuple(
+        (name, "raise RuntimeError('import error')" if name == "cache.py" else text)
+        for name, text in task.files
+    ))
+    rejected, passed, diag = verify_control_task(broken)
+    assert not rejected and passed
+    assert "starter" in diag and "no-op" in diag and "import error" in diag
+    OpenCodeWorkspace(tmp_path, files=dict(task.files) | {"cache.py": "import os; os._exit(0)"})
+    grade = grade_control_workspace(task, tmp_path)
+    assert not grade.passed and "Missing passing test results" in grade.diagnostic
+
+
+def test_active_controls_disjoint_and_held_back_tests_screened():
+    others = get_tasks() + get_plan_tasks()
+    assert len({t.family_id for t in ALL_CONTROL_TASKS}) == 12
+    assert len(HARD_CONTROL_TASKS) == 4
+    assert not check_control_overlap()
+    assert {t.family_id for t in REGRESSION_CONTROL_TASKS} == {"kahn", "rle", "bounded-window"}
+    assert {t.family_id for t in REGRESSION_CONTROL_TASKS} <= {t.family_id for t in others}
+    hidden = [(t.id, t.hidden_tests) for t in ALL_CONTROL_TASKS if t.hidden_tests]
+    assert len(hidden) == 7
+    assert {(src, dst) for src, dst, _ in check_records_eval_overlap(hidden)} == {
+        (task_id, task_id) for task_id, _ in hidden
+    }
+
+
+@pytest.mark.parametrize("task", [t for t in ALL_CONTROL_TASKS if t.hidden_tests], ids=lambda t: t.id)
+def test_hard_controls_need_both_modules_and_withhold_tests(task, tmp_path):
+    starter = dict(task.files)
+    editable = starter.keys() - set(task.protected_files)
+    assert len(editable) == 2 and editable == dict(task.reference_files).keys()
+    messages = [message["content"] for message in build_control_messages(task)]
+    hidden_names = re.findall(r"(?:def|fn) (\w+)\(", task.hidden_tests)
+    assert hidden_names
+    for name in hidden_names:
+        assert not any(name in content for content in [*messages, *starter.values()])
+    for content in starter.values():
+        assert not re.search(r"(?m)^\s*(?:#(?!\[)|//|/\*)", content)
+    for path, source in task.reference_files:
+        assert starter[path] != source
+        OpenCodeWorkspace(tmp_path, files=starter | {path: source})
+        grade = grade_control_workspace(task, tmp_path)
+        assert not grade.passed, f"{task.id} solved with only {path}"
+        assert {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file()} == starter.keys()
+        for name in task.protected_files:
+            assert (tmp_path / name).read_text() == starter[name]
+
+
+@pytest.mark.parametrize("task_id,filename,original,mutant,failing_test", [
+    ("ctrl-py-json-patch", "patch.py", "parent[key] = deepcopy(value)",
+     "parent[key] = value", "test_aliases_and_rejections"),
+    ("ctrl-py-media-negotiation", "accept.py", "quality > 1000 or ", "", "test_rejected_header"),
+    ("ctrl-rs-admissions", "src/rank.rs", "!ranking.contains(&candidate)", "false", "limited_roster"),
+    ("ctrl-rs-text-diff", "src/patch.rs", "out.len() != new", "false", "inconsistent_diff"),
+    ("ctrl-rs-bowling", "src/score.rs", "rolls.is_empty().then_some(scores)",
+     "Some(scores)", "impossible_scorecards"),
+    ("ctrl-rs-polygon", "src/edge.rs", "i128::from(x) - i128::from(y)",
+     "i128::from(x - y)", "wide_coordinates"),
+    ("ctrl-rs-sandpile", "src/avalanche.rs", "if count == 0", "if spill == 0", "interior_wave"),
+])
+def test_visible_only_success_fails_hidden_grading(task_id, filename, original, mutant, failing_test, tmp_path):
+    task = next(t for t in ALL_CONTROL_TASKS if t.id == task_id)
+    files = dict(task.files) | dict(task.reference_files)
+    assert original in files[filename]
+    files[filename] = files[filename].replace(original, mutant, 1)
+    OpenCodeWorkspace(tmp_path, files=files)
+    public = grade_control_workspace(replace(task, hidden_tests=""), tmp_path)
+    assert public.passed, public.diagnostic
+    full = grade_control_workspace(task, tmp_path)
+    assert not full.passed and failing_test in full.diagnostic
+
+
 def test_wrong_submissions_fail_and_actual_diff_is_retained():
     """Three mutants from the grader audit must fail independent behavioral checks."""
-    tasks = {t.id: t for t in get_control_tasks()}
+    tasks = {t.id: t for t in (*get_control_tasks(), *REGRESSION_CONTROL_TASKS)}
     for task_id, filename, original, mutated in (
         ("ctrl-py-lru-cache", "cache.py", "if key not in self._store and len(self._store)", "if len(self._store)"),
         ("ctrl-py-semver-range", "matcher.py", "return lo <= v < hi", "return v < hi"),

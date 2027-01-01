@@ -4,14 +4,14 @@ import re
 import pytest
 
 from blood_bench.catalog import check_records_eval_overlap, get_tasks, heldout_family_ids
-from blood_bench.control_tasks import get_control_tasks
+from blood_bench.control_tasks import REGRESSION_CONTROL_TASKS, get_control_tasks
 from blood_bench.plan_tasks import get_plan_tasks
 from blood_bench.runner import export_distill_pack
 from blood_bench.schema import Split
 
 
 def test_family_grouping_and_renamed_kmp():
-    tasks = {t.id: t for t in [*get_tasks(), *get_plan_tasks(), *get_control_tasks()]}
+    tasks = {t.id: t for t in [*get_tasks(), *get_plan_tasks(), *get_control_tasks(), *REGRESSION_CONTROL_TASKS]}
     assert all(task.family_id for task in tasks.values())
     assert tasks["eval-algo-kahn-topo"].family_id == tasks["ctrl-rs-topo-deps"].family_id
     assert tasks["plan-blood-fsm-verify"].family_id == tasks["confirm-fsm-kiln"].family_id

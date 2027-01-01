@@ -9,7 +9,7 @@ Blood-bench evaluates code generation, compiler-guided repair, read-only plannin
 | Blood train | 26 candidate tasks. Family screening retains 23 for the current packs |
 | Blood eval | 15 development tasks, including six algorithms and a paired division task |
 | Blood confirm8 | Eight previously observed tasks, retained for regression testing |
-| Control | Eight Python and Rust Build tasks |
+| Control | Six Python and six Rust Build tasks, including seven with held-back tests |
 | Plan | Six Blood and six Python or Rust fixtures with executable reference patches and held-back tests |
 
 All 23 Blood evaluation and confirmation tasks have public contracts checked from a separate namespace. The grader records unmeasured contracts and distinguishes failed, unrun and inapplicable criteria. The three shadow pairs keep the submitted source in scope and change a designated type annotation. A passing result applies to the tests executed.

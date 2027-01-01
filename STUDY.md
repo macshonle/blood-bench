@@ -66,7 +66,7 @@ A proposed longer guide would combine the standard `SKILL.md` with screened exam
 
 ### Plan and Build
 
-Build uses the OpenCode-style `read`, `grep`, `glob`, `edit`, `write`, `shell` and optional `skill` tools. The eight non-Blood Build controls cover Rust and Python. Use isolated execution for untrusted model output. A temporary working directory alone does not isolate the host.
+Build uses the OpenCode-style `read`, `grep`, `glob`, `edit`, `write`, `shell` and optional `skill` tools. The 12 non-Blood Build controls cover six Rust and six Python workspaces. Four harder multi-module tasks cover immutable JSON patches, media negotiation, admissions and text diffs. Three historical Rust fixtures share families with Blood (bounded window, run-length encoding and Kahn sorting). Keep those three for grader regression and training exclusion only. Replace their active slots with bowling, polygon containment and sandpile stabilization. All seven additions use held-back tests. Report outcomes for the five retained controls, three replacements and four harder tasks separately alongside the total. Re-measure frozen success to check for a ceiling before interpreting the interaction. Use isolated execution for untrusted model output. A temporary working directory alone does not isolate the host.
 
 Plan has 12 tasks, six Blood, three Rust and three Python. `verify-plan` checks an intended starter failure, a reference patch against visible and held-back tests, a failing no-op and the reference plan. Blood's kiln fixture uses an exhaustive test over 12 state/command pairs. The pinned compiler rejects a top-level `verify` declaration.
 

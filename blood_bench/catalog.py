@@ -719,11 +719,11 @@ def get_tasks(
 
 def _heldout_tasks():
     # Lazy imports avoid the catalog → harness → runner → catalog cycle.
-    from .control_tasks import get_control_tasks
+    from .control_tasks import REGRESSION_CONTROL_TASKS, get_control_tasks
     from .plan_tasks import get_plan_tasks
 
     return (*get_tasks(split=Split.EVAL), *get_tasks(split=Split.CONFIRM),
-            *get_plan_tasks(), *get_control_tasks())
+            *get_plan_tasks(), *get_control_tasks(), *REGRESSION_CONTROL_TASKS)
 
 
 def heldout_family_ids() -> frozenset[str]:
@@ -742,6 +742,7 @@ def _heldout_texts(task):
             yield text
         if hasattr(task, "reference_plan"):
             yield json.dumps(task.reference_plan, sort_keys=True)
+        if task.hidden_tests:
             yield task.hidden_tests
 
 
@@ -820,6 +821,25 @@ def check_records_eval_overlap(
         for task_id, span in _hits(text, ngram):
             collisions.setdefault((record_id, task_id), span)
     return [(rid, tid, span) for (rid, tid), span in collisions.items()]
+
+
+def check_control_overlap(ngram: int = 8) -> list[tuple[str, str, str]]:
+    """Check active Build controls against all Blood splits and Plan, including tests."""
+    from .control_tasks import get_control_tasks
+    from .plan_tasks import get_plan_tasks
+
+    controls = get_control_tasks()
+    others = [*get_tasks(), *get_plan_tasks()]
+    control_ids = {t.id for t in controls}
+    hits = [(c.id, t.id, f"shared family {t.family_id}")
+            for c in controls for t in others if c.family_id == t.family_id]
+    short = {span: c.id for c in controls for span in _words(c.prompt, ngram)}
+    hits.extend((short[span], t.id, " ".join(span)) for t in others
+                for span in _words(t.prompt, ngram) if span in short)
+    records = [(t.id, text) for t in others for text in _heldout_texts(t)]
+    hits.extend((c, t, span) for t, c, span in check_records_eval_overlap(records, max(12, ngram))
+                if c in control_ids)
+    return hits
 
 
 def check_train_eval_overlap(ngram: int = 8) -> list[tuple[str, str, str]]:
