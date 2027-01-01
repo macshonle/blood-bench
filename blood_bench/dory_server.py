@@ -343,14 +343,19 @@ def parse_dory_tool_calls(
     return clean_content, calls, reasoning
 
 
-def load_safetensors_f32(path: Path) -> dict[str, tuple[tuple[int, ...], bytes]]:
-    """Pure-stdlib safetensors reader returning `{name: (shape, raw_f32_bytes)}`."""
+def load_safetensors_with_meta(
+    path: Path,
+) -> tuple[dict[str, tuple[tuple[int, ...], bytes]], dict[str, str]]:
+    """Pure-stdlib safetensors reader returning `({name: (shape, raw_f32_bytes)}, metadata)`."""
     raw = path.read_bytes()
     if len(raw) < 8:
         raise ValueError(f"Invalid safetensors file: {path}")
     header_len = struct.unpack("<Q", raw[:8])[0]
     header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
     data_base = 8 + header_len
+    meta_out: dict[str, str] = {}
+    if isinstance(header.get("__metadata__"), dict):
+        meta_out = {str(k): str(v) for k, v in header["__metadata__"].items()}
     out: dict[str, tuple[tuple[int, ...], bytes]] = {}
     for key, meta in header.items():
         if key == "__metadata__":
@@ -359,19 +364,41 @@ def load_safetensors_f32(path: Path) -> dict[str, tuple[tuple[int, ...], bytes]]
             raise ValueError(f"Expected F32 tensor for {key}, got {meta.get('dtype')}")
         start, end = meta["data_offsets"]
         out[key] = (tuple(int(d) for d in meta["shape"]), raw[data_base + start : data_base + end])
-    return out
+    return out, meta_out
+
+
+def load_safetensors_f32(path: Path) -> dict[str, tuple[tuple[int, ...], bytes]]:
+    """Pure-stdlib safetensors reader returning `{name: (shape, raw_f32_bytes)}`."""
+    tensors, _ = load_safetensors_with_meta(path)
+    return tensors
 
 
 def parse_adapter_spec(value: str) -> tuple[str, str, Path]:
-    """Parse `NAME=[s0:|s_offset:]PATH` adapter specs."""
+    """Parse `NAME=[s0:|s_offset:|lora:|bundle:]PATH` or `+`-joined composite specs.
+
+    For single-component specs, returns `(name, kind, Path(path_str))`.
+    For `+`-joined composite specs (e.g. `combo=s0:a.safetensors+s_offset:b.safetensors`),
+    returns `(name, "composite", Path(spec))` where `spec` preserves the raw `+`-joined string.
+    """
     name, sep, spec = value.partition("=")
     if not sep or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
-        raise argparse.ArgumentTypeError("Expected NAME=[s0:|s_offset:]PATH")
+        raise argparse.ArgumentTypeError("Expected NAME=[s0:|s_offset:|lora:|bundle:]PATH")
+    if "+" in spec:
+        parts = [p for p in spec.split("+") if p]
+        if len(parts) < 2:
+            raise argparse.ArgumentTypeError("Composite adapter spec requires at least two components separated by '+'")
+        for part in parts:
+            kind, colon, path_str = part.partition(":")
+            if not colon or kind not in ("s0", "s_offset", "lora", "bundle") or not path_str:
+                raise argparse.ArgumentTypeError(
+                    "Each composite component must use s0:PATH, s_offset:PATH, lora:PATH, or bundle:PATH"
+                )
+        return name, "composite", Path(spec)
     kind, colon, path_str = spec.partition(":")
     if not colon:
         kind, path_str = "s_offset", spec
-    if kind not in ("s0", "s_offset") or not path_str:
-        raise argparse.ArgumentTypeError("Expected s0:PATH or s_offset:PATH")
+    if kind not in ("s0", "s_offset", "lora", "bundle") or not path_str:
+        raise argparse.ArgumentTypeError("Expected s0:PATH, s_offset:PATH, lora:PATH, or bundle:PATH")
     return name, kind, Path(path_str)
 
 
@@ -652,13 +679,29 @@ class TorchDoryBackend(BaseDoryBackend):
         *,
         s0_path: Path | None = None,
         s_offset_path: Path | None = None,
+        lora_path: Path | None = None,
         adapters: tuple[tuple[str, str, Path], ...] = (),
         device: str | None = None,
         model: Any | None = None,
         tokenizer: Any | None = None,
     ) -> None:
-        for p in (s0_path, s_offset_path, *(path for _, _, path in adapters)):
-            if p is not None and not Path(p).is_file():
+        # Validate all referenced files upfront (fail-closed before loading weights).
+        def _iter_adapter_paths() -> list[Path]:
+            paths: list[Path] = []
+            for p in (s0_path, s_offset_path, lora_path):
+                if p is not None:
+                    paths.append(Path(p))
+            for _, kind, path in adapters:
+                if kind == "composite":
+                    for part in str(path).split("+"):
+                        _, _, sub_path = part.partition(":")
+                        paths.append(Path(sub_path))
+                else:
+                    paths.append(Path(path))
+            return paths
+
+        for p in _iter_adapter_paths():
+            if not p.is_file():
                 raise FileNotFoundError(f"Adapter file not found: {p}")
 
         import numpy as np
@@ -686,27 +729,101 @@ class TorchDoryBackend(BaseDoryBackend):
 
         self.eos_ids = set(getattr(self.tokenizer, "eos_ids", set()) or set())
 
-        def _load_dict(p: Path | None) -> dict[str, Any] | None:
+        def _to_tensor(shape: tuple[int, ...], buf: bytes) -> Any:
+            return torch.from_numpy(np.frombuffer(buf, dtype=np.float32).reshape(shape).copy()).to(
+                device=self._device, dtype=torch.float32
+            )
+
+        def _parse_lora(
+            raw_map: dict[str, tuple[tuple[int, ...], bytes]],
+            meta: dict[str, str],
+            *,
+            prefix: str = "",
+        ) -> dict[str, tuple[Any, Any, float]]:
+            alpha = float(meta.get("lora_alpha", "16.0"))
+            grouped: dict[str, dict[str, Any]] = {}
+            for k, (shape, buf) in raw_map.items():
+                if prefix and not k.startswith(prefix):
+                    continue
+                sub = k[len(prefix) :] if prefix else k
+                if sub.endswith(".lora_A"):
+                    mod = sub[: -len(".lora_A")]
+                    grouped.setdefault(mod, {})["A"] = _to_tensor(shape, buf)
+                elif sub.endswith(".lora_B"):
+                    mod = sub[: -len(".lora_B")]
+                    grouped.setdefault(mod, {})["B"] = _to_tensor(shape, buf)
+            out: dict[str, tuple[Any, Any, float]] = {}
+            for mod, pair in grouped.items():
+                if "A" not in pair or "B" not in pair:
+                    raise ValueError(f"Incomplete LoRA pair for {mod}")
+                rank = int(pair["A"].shape[0])
+                scale = alpha / float(rank)
+                out[mod] = (pair["A"], pair["B"], scale)
+            return out
+
+        def _load_component(
+            kind: str, path: Path
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, tuple[Any, Any, float]] | None]:
+            raw_map, meta = load_safetensors_with_meta(path)
+            if kind == "s0":
+                return {k: _to_tensor(s, b) for k, (s, b) in raw_map.items()}, None, None
+            if kind == "s_offset":
+                return None, {k: _to_tensor(s, b) for k, (s, b) in raw_map.items()}, None
+            if kind == "lora":
+                pref = "lora." if any(k.startswith("lora.") for k in raw_map) else ""
+                return None, None, _parse_lora(raw_map, meta, prefix=pref)
+            if kind == "bundle":
+                s0_d = {
+                    k[len("s0.") :]: _to_tensor(s, b)
+                    for k, (s, b) in raw_map.items()
+                    if k.startswith("s0.")
+                }
+                off_d = {
+                    k[len("s_offset.") :]: _to_tensor(s, b)
+                    for k, (s, b) in raw_map.items()
+                    if k.startswith("s_offset.")
+                }
+                lora_d = _parse_lora(raw_map, meta, prefix="lora.")
+                return (s0_d or None), (off_d or None), (lora_d or None)
+            raise ValueError(f"Unsupported adapter kind: {kind!r}")
+
+        def _load_plain(p: Path | None, kind: str) -> Any:
             if p is None:
                 return None
-            raw_map = load_safetensors_f32(p)
-            return {
-                k: torch.from_numpy(np.frombuffer(buf, dtype=np.float32).reshape(shape).copy()).to(
-                    device=self._device, dtype=torch.float32
-                )
-                for k, (shape, buf) in raw_map.items()
-            }
+            s0_c, off_c, lora_c = _load_component(kind, p)
+            return s0_c if kind == "s0" else (off_c if kind == "s_offset" else lora_c)
 
-        self.default_pair = (_load_dict(s0_path), _load_dict(s_offset_path))
-        self._adapter_map: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+        self.default_triple = (
+            _load_plain(s0_path, "s0"),
+            _load_plain(s_offset_path, "s_offset"),
+            _load_plain(lora_path, "lora"),
+        )
+        self._adapter_map: dict[
+            str,
+            tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, tuple[Any, Any, float]] | None],
+        ] = {}
         for name, kind, path in adapters:
-            arrs = _load_dict(path)
-            self._adapter_map[name] = (arrs, None) if kind == "s0" else (None, arrs)
+            if kind == "composite":
+                s0_m: dict[str, Any] | None = None
+                off_m: dict[str, Any] | None = None
+                lora_m: dict[str, tuple[Any, Any, float]] | None = None
+                for part in str(path).split("+"):
+                    ckind, _, cpath = part.partition(":")
+                    s0_c, off_c, lora_c = _load_component(ckind, Path(cpath))
+                    if s0_c:
+                        s0_m = {**(s0_m or {}), **s0_c}
+                    if off_c:
+                        off_m = {**(off_m or {}), **off_c}
+                    if lora_c:
+                        lora_m = {**(lora_m or {}), **lora_c}
+                self._adapter_map[name] = (s0_m, off_m, lora_m)
+            else:
+                self._adapter_map[name] = _load_component(kind, path)
         self.adapters = tuple(self._adapter_map.keys())
 
     def generate(self, req: ChatRequest) -> tuple[str, int, int, str]:
         torch = self._torch
-        s0, offsets = self._adapter_map[req.adapter] if req.adapter else self.default_pair
+        s0, offsets, lora = self._adapter_map[req.adapter] if req.adapter else self.default_triple
         tokens = self.tokenizer.encode(req.prompt)
         if not tokens:
             return "", 0, 0, "stop"
@@ -722,7 +839,7 @@ class TorchDoryBackend(BaseDoryBackend):
             logits = None
             for i in range(0, len(tokens), chunk):
                 ids = torch.tensor([tokens[i : i + chunk]], dtype=torch.long, device=self._device)
-                logits = self.model(ids, passes=req.k, cache=cache, s_offset=offsets)[:, -1, :]
+                logits = self.model(ids, passes=req.k, cache=cache, s_offset=offsets, lora=lora)[:, -1, :]
 
             assert logits is not None
             generated: list[int] = []
@@ -749,7 +866,7 @@ class TorchDoryBackend(BaseDoryBackend):
                     break
                 generated.append(tok_id)
                 step_ids = torch.tensor([[tok_id]], dtype=torch.long, device=self._device)
-                logits = self.model(step_ids, passes=req.k, cache=cache, s_offset=offsets)[:, -1, :]
+                logits = self.model(step_ids, passes=req.k, cache=cache, s_offset=offsets, lora=lora)[:, -1, :]
 
             text = self.tokenizer.decode(generated)
             return text, len(tokens), len(generated), finish_reason

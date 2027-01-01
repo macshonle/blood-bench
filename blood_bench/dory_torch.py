@@ -171,11 +171,75 @@ class DoryCache:
         self.slots = slots
 
 
+def _apply_linear(
+    linear: nn.Linear,
+    x: torch.Tensor,
+    lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None,
+    key: str,
+) -> torch.Tensor:
+    out = linear(x)
+    if lora is not None and key in lora:
+        lora_a, lora_b, scale = lora[key]
+        delta = F.linear(F.linear(x, lora_a.to(x.dtype)), lora_b.to(x.dtype))
+        out = out + delta * scale
+    return out
+
+
+def iter_lora_targets(
+    cfg: DoryConfig,
+    *,
+    placement: str = "disjoint",
+    scope: str = "all",
+) -> list[tuple[str, int, int]]:
+    """Return `(projection_key, in_features, out_features)` for Dory LoRA (`D`).
+
+    - `placement="disjoint"`: MLP (`up_proj`, `down_proj`) + full-attention
+      (`q_proj`, `k_proj`, `v_proj`, `o_proj`) projections ONLY — zero overlap
+      with the recurrent GDP layers where `S0` and `O` (`s_offset`) sit.
+    - `placement="all"`: additionally includes GDP (`v_proj`, `k_proj`, `q_proj`,
+      `z_proj`, `out_proj`) for overlapping interference ablations.
+    - `scope="all"` targets all 52 layers; `scope="recurrent"` targets only the
+      24 middle recurrent-block layers (`n_input_layers .. n_input+n_recurrent-1`).
+    """
+    if placement not in ("disjoint", "all"):
+        raise ValueError(f"Unsupported LoRA placement: {placement!r}")
+    if scope not in ("all", "recurrent"):
+        raise ValueError(f"Unsupported LoRA scope: {scope!r}")
+
+    lo = cfg.n_input_layers if scope == "recurrent" else 0
+    hi = (cfg.n_input_layers + cfg.n_recurrent_layers) if scope == "recurrent" else cfg.num_hidden_layers
+    w = cfg.hidden_size
+    kd = cfg.linear_num_key_heads * cfg.linear_key_head_dim
+    vd = cfg.linear_num_value_heads * cfg.linear_value_head_dim
+    m = cfg.linear_num_householder
+
+    targets: list[tuple[str, int, int]] = []
+    for idx in range(lo, hi):
+        ltype = cfg.layer_types[idx]
+        prefix = f"layers.{idx}.mixer"
+        if ltype == "mlp":
+            targets.append((f"{prefix}.up_proj", w, cfg.intermediate_size))
+            targets.append((f"{prefix}.down_proj", cfg.intermediate_size, w))
+        elif ltype == "full_attention":
+            targets.append((f"{prefix}.q_proj", w, cfg.head_dim * cfg.num_attention_heads))
+            targets.append((f"{prefix}.k_proj", w, cfg.head_dim * cfg.num_key_value_heads))
+            targets.append((f"{prefix}.v_proj", w, cfg.head_dim * cfg.num_key_value_heads))
+            targets.append((f"{prefix}.o_proj", cfg.head_dim * cfg.num_attention_heads, w))
+        elif ltype == "linear_attention" and placement == "all":
+            targets.append((f"{prefix}.v_proj", w, m * vd))
+            targets.append((f"{prefix}.k_proj", w, m * kd))
+            targets.append((f"{prefix}.q_proj", w, kd))
+            targets.append((f"{prefix}.z_proj", w, vd))
+            targets.append((f"{prefix}.out_proj", vd, w))
+    return targets
+
+
 class _GDP(nn.Module):
     """Gated DeltaProduct mixer with `m` Householder updates per token (FP32 state)."""
 
-    def __init__(self, cfg: DoryConfig) -> None:
+    def __init__(self, cfg: DoryConfig, layer_idx: int = 0) -> None:
         super().__init__()
+        self.prefix = f"layers.{layer_idx}.mixer"
         self.m = cfg.linear_num_householder
         self.hk = cfg.linear_num_key_heads
         self.hv = cfg.linear_num_value_heads
@@ -203,11 +267,21 @@ class _GDP(nn.Module):
         self,
         x: torch.Tensor,
         cache: _GDPCache | None = None,
+        s0: torch.Tensor | None = None,
         s_offset: torch.Tensor | None = None,
+        lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None = None,
     ) -> torch.Tensor:
         batch, length, _ = x.shape
         m, hk, hv, dk, dv = self.m, self.hk, self.hv, self.dk, self.dv
-        mixed = torch.cat((self.v_proj(x), self.k_proj(x), self.q_proj(x)), dim=-1)
+        p = self.prefix
+        mixed = torch.cat(
+            (
+                _apply_linear(self.v_proj, x, lora, f"{p}.v_proj"),
+                _apply_linear(self.k_proj, x, lora, f"{p}.k_proj"),
+                _apply_linear(self.q_proj, x, lora, f"{p}.q_proj"),
+            ),
+            dim=-1,
+        )
         keep = self.kernel_size - 1
         if cache is not None and cache.conv_tail is not None:
             conv_in = torch.cat((cache.conv_tail, mixed), dim=1)
@@ -237,6 +311,9 @@ class _GDP(nn.Module):
             state = cache.state
             if state.shape[0] != batch:
                 state = state.expand(batch, -1, -1, -1).contiguous()
+        elif s0 is not None:
+            t = s0.to(device=x.device, dtype=torch.float32)
+            state = t.unsqueeze(0).expand(batch, -1, -1, -1) if t.ndim == 3 else t
         else:
             state = x.new_zeros((batch, hv, dv, dk), dtype=torch.float32)
 
@@ -282,12 +359,12 @@ class _GDP(nn.Module):
                 beta_fla,
                 scale=1.0,
                 initial_state=init_state,
-                output_final_state=True,
+                output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=False,
             )
             out_f = out_virt[:, m - 1 :: m].float()
-            assert final_state is not None
-            state = final_state.transpose(-1, -2).float().contiguous()
+            if final_state is not None:
+                state = final_state.transpose(-1, -2).float().contiguous()
         else:
             decay = torch.exp(log_decay)
             outputs = []
@@ -308,16 +385,19 @@ class _GDP(nn.Module):
             out_f = out_f + torch.einsum("bthk,hdk->bthd", q_exp, s_offset.float())
 
         out = out_f.flatten(2).to(x.dtype)
-        gated = out.float() * F.silu(self.z_proj(x).float())
+        z_out = _apply_linear(self.z_proj, x, lora, f"{p}.z_proj")
+        gated = out.float() * F.silu(z_out.float())
         grouped = _rms(gated.reshape(batch, length, hk, -1), self.eps)
-        return self.out_proj((grouped.flatten(2) * self.norm.weight.float()).to(x.dtype))
+        normed = (grouped.flatten(2) * self.norm.weight.float()).to(x.dtype)
+        return _apply_linear(self.out_proj, normed, lora, f"{p}.out_proj")
 
 
 class _Attention(nn.Module):
     """Grouped-query NoPE attention with optional incremental KV cache."""
 
-    def __init__(self, cfg: DoryConfig) -> None:
+    def __init__(self, cfg: DoryConfig, layer_idx: int = 0) -> None:
         super().__init__()
+        self.prefix = f"layers.{layer_idx}.mixer"
         w, d = cfg.hidden_size, cfg.head_dim
         self.d = d
         self.nh = cfg.num_attention_heads
@@ -328,11 +408,17 @@ class _Attention(nn.Module):
         self.v_proj = nn.Linear(w, d * self.nkv, bias=False)
         self.o_proj = nn.Linear(d * self.nh, w, bias=False)
 
-    def forward(self, x: torch.Tensor, cache: _KVCache | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cache: _KVCache | None = None,
+        lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None = None,
+    ) -> torch.Tensor:
         batch, length, _ = x.shape
-        q = self.q_proj(x).reshape(batch, length, self.nh, self.d).transpose(1, 2)
-        k = self.k_proj(x).reshape(batch, length, self.nkv, self.d).transpose(1, 2)
-        v = self.v_proj(x).reshape(batch, length, self.nkv, self.d).transpose(1, 2)
+        p = self.prefix
+        q = _apply_linear(self.q_proj, x, lora, f"{p}.q_proj").reshape(batch, length, self.nh, self.d).transpose(1, 2)
+        k = _apply_linear(self.k_proj, x, lora, f"{p}.k_proj").reshape(batch, length, self.nkv, self.d).transpose(1, 2)
+        v = _apply_linear(self.v_proj, x, lora, f"{p}.v_proj").reshape(batch, length, self.nkv, self.d).transpose(1, 2)
         if cache is not None:
             k, v = cache.update(k, v)
         k_rep = k.repeat_interleave(self.groups, dim=1)
@@ -349,17 +435,24 @@ class _Attention(nn.Module):
             k_pos = torch.arange(total_len, device=x.device)[None, :]
             mask = k_pos <= q_pos
             y = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=mask)
-        return self.o_proj(y.transpose(1, 2).reshape(batch, length, -1))
+        return _apply_linear(self.o_proj, y.transpose(1, 2).reshape(batch, length, -1), lora, f"{p}.o_proj")
 
 
 class _FFN(nn.Module):
-    def __init__(self, cfg: DoryConfig) -> None:
+    def __init__(self, cfg: DoryConfig, layer_idx: int = 0) -> None:
         super().__init__()
+        self.prefix = f"layers.{layer_idx}.mixer"
         self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
         self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.relu(self.up_proj(x)).square())
+    def forward(
+        self,
+        x: torch.Tensor,
+        lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None = None,
+    ) -> torch.Tensor:
+        p = self.prefix
+        up = _apply_linear(self.up_proj, x, lora, f"{p}.up_proj")
+        return _apply_linear(self.down_proj, F.relu(up).square(), lora, f"{p}.down_proj")
 
 
 class _LoopConditioning(nn.Module):
@@ -390,11 +483,11 @@ class _DecoderLayer(nn.Module):
         self.layer_type = cfg.layer_types[idx]
         self.norm = _RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         if self.layer_type == "linear_attention":
-            self.mixer: nn.Module = _GDP(cfg)
+            self.mixer: nn.Module = _GDP(cfg, layer_idx=idx)
         elif self.layer_type == "full_attention":
-            self.mixer = _Attention(cfg)
+            self.mixer = _Attention(cfg, layer_idx=idx)
         elif self.layer_type == "mlp":
-            self.mixer = _FFN(cfg)
+            self.mixer = _FFN(cfg, layer_idx=idx)
         else:
             raise ValueError(f"Unknown Dory layer type: {self.layer_type!r}")
         if idx >= cfg.n_input_layers:
@@ -405,18 +498,20 @@ class _DecoderLayer(nn.Module):
         x: torch.Tensor,
         cond: torch.Tensor | None = None,
         cache: _GDPCache | _KVCache | None = None,
+        s0: torch.Tensor | None = None,
         s_offset: torch.Tensor | None = None,
+        lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None = None,
     ) -> torch.Tensor:
         z = self.norm(x)
         gate: torch.Tensor | None = None
         if cond is not None:
             z, gate = self.loop_conditioning(z, cond)
         if self.layer_type == "mlp":
-            branch = self.mixer(z)
+            branch = self.mixer(z, lora=lora)
         elif self.layer_type == "full_attention":
-            branch = self.mixer(z, cache=cache)
+            branch = self.mixer(z, cache=cache, lora=lora)
         else:
-            branch = self.mixer(z, cache=cache, s_offset=s_offset)
+            branch = self.mixer(z, cache=cache, s0=s0, s_offset=s_offset, lora=lora)
         return x + (branch * gate if gate is not None else branch)
 
 
@@ -470,7 +565,7 @@ class _StateUpdate(nn.Module):
 
 
 class DoryTorchModel(nn.Module):
-    """Pure-PyTorch Dory 2.0 4B model with incremental caching and `S0` / `O` hooks."""
+    """Pure-PyTorch Dory 2.0 4B model with incremental caching and `S0` / `O` / `D` hooks."""
 
     def __init__(self, cfg: DoryConfig) -> None:
         super().__init__()
@@ -522,7 +617,10 @@ class DoryTorchModel(nn.Module):
         *,
         passes: int | None = None,
         cache: DoryCache | None = None,
+        s0: dict[str, torch.Tensor] | None = None,
         s_offset: dict[str, torch.Tensor] | None = None,
+        lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None = None,
+        grad_checkpoint: bool = False,
     ) -> torch.Tensor:
         k = self.n_loops if passes is None else int(passes)
         if cache is not None and cache.loops != k:
@@ -530,13 +628,25 @@ class DoryTorchModel(nn.Module):
 
         lo = self.cfg.n_input_layers
         hi = lo + self.cfg.n_recurrent_layers
+        use_ckpt = grad_checkpoint and cache is None and torch.is_grad_enabled()
 
         def run_layer(idx: int, x: torch.Tensor, cond: torch.Tensor | None, loop_idx: int) -> torch.Tensor:
             layer = self.layers[idx]
             site = idx + 1
             slot = cache.slots.get((site, loop_idx)) if cache is not None else None
-            off = s_offset.get(f"p{site}") if (s_offset is not None and lo <= idx < hi) else None
-            return layer(x, cond=cond, cache=slot, s_offset=off)
+            in_rec = lo <= idx < hi
+            init_s0 = s0.get(f"p{site}") if (s0 is not None and in_rec and cache is None) else None
+            off = s_offset.get(f"p{site}") if (s_offset is not None and in_rec) else None
+            if use_ckpt:
+                return torch.utils.checkpoint.checkpoint(
+                    lambda _x, _c, _s0, _off: layer(_x, cond=_c, cache=None, s0=_s0, s_offset=_off, lora=lora),
+                    x,
+                    cond,
+                    init_s0,
+                    off,
+                    use_reentrant=False,
+                )
+            return layer(x, cond=cond, cache=slot, s0=init_s0, s_offset=off, lora=lora)
 
         h = self.embed_tokens(input_ids)
         for idx in range(lo):

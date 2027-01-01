@@ -190,9 +190,47 @@ def main(argv: list[str] | None = None) -> int:
         "--adapters",
         action="append",
         default=[],
-        metavar="NAME=[s0:|s_offset:]PATH",
-        help="Hot-swappable named adapters exposed as dory-k4:NAME",
+        metavar="NAME=[s0:|s_offset:|lora:|bundle:]PATH",
+        help="Hot-swappable named adapters (supports '+' composite specs) exposed as dory-k4:NAME",
     )
+
+    p_tr = sub.add_parser(
+        "train-dory",
+        help="Train or snapshot a Wave 1 Dory 2.0 adapter (s0_snapshot, s0, o, s0+o, d, o+d, s0+o+d)",
+    )
+    p_tr.add_argument("--model-dir", required=True, help="Local Dory 2.0 checkpoint folder or HF repo ID")
+    p_tr.add_argument(
+        "--arm",
+        required=True,
+        choices=["s0_snapshot", "s0", "o", "s0+o", "d", "o+d", "s0+o+d"],
+        help="Wave 1 adapter arm to capture or train",
+    )
+    p_tr.add_argument("--out", type=Path, required=True, help="Output .safetensors path (also writes .meta.json)")
+    p_tr.add_argument("--distill-path", type=Path, default=Path("runs/blood_v0_0_28_distill.jsonl"))
+    p_tr.add_argument("--skill-path", type=Path, default=_default_skill_path())
+    p_tr.add_argument("--loss", choices=["kl", "ce"], default="kl", help="Top-k raw-logit KL or hard-label CE")
+    p_tr.add_argument("--student-mode", choices=["tiny_anchor", "no_anchor"], default="tiny_anchor")
+    p_tr.add_argument("--passes", type=int, default=4, choices=[1, 2, 3, 4])
+    p_tr.add_argument("--epochs", type=int, default=6)
+    p_tr.add_argument("--lr", type=float, default=2e-3)
+    p_tr.add_argument("--lora-lr", type=float, default=None)
+    p_tr.add_argument("--weight-decay", type=float, default=0.0)
+    p_tr.add_argument("--grad-accum", type=int, default=4)
+    p_tr.add_argument("--max-grad-norm", type=float, default=1.0)
+    p_tr.add_argument("--warmup-ratio", type=float, default=0.1)
+    p_tr.add_argument("--top-k", type=int, default=64)
+    p_tr.add_argument("--kl-temp", type=float, default=1.0)
+    p_tr.add_argument("--ce-weight", type=float, default=0.1)
+    p_tr.add_argument("--max-seq-len", type=int, default=2048)
+    p_tr.add_argument("--seed", type=int, default=421)
+    p_tr.add_argument("--lora-rank", type=int, default=8)
+    p_tr.add_argument("--lora-alpha", type=float, default=16.0)
+    p_tr.add_argument("--lora-placement", choices=["disjoint", "all"], default="disjoint")
+    p_tr.add_argument("--lora-scope", choices=["all", "recurrent"], default="all")
+    p_tr.add_argument("--snapshot-loop", choices=["last", "mean", "first"], default="last")
+    p_tr.add_argument("--no-grad-checkpoint", action="store_true")
+    p_tr.add_argument("--max-records", type=int, default=0)
+    p_tr.add_argument("--device", default=None)
 
     args = parser.parse_args(argv)
 
@@ -756,6 +794,44 @@ def main(argv: list[str] | None = None) -> int:
                 srv.serve_forever()
         except KeyboardInterrupt:
             print("\nStopped.")
+        return 0
+
+    if args.command == "train-dory":
+        from .dory_train import DoryTrainConfig, load_and_train_dory
+
+        tcfg = DoryTrainConfig(
+            arm=args.arm,
+            out_path=args.out,
+            distill_path=args.distill_path,
+            skill_path=args.skill_path,
+            loss=args.loss,
+            student_mode=args.student_mode,
+            passes=args.passes,
+            epochs=args.epochs,
+            lr=args.lr,
+            lora_lr=args.lora_lr,
+            weight_decay=args.weight_decay,
+            grad_accum=args.grad_accum,
+            max_grad_norm=args.max_grad_norm,
+            warmup_ratio=args.warmup_ratio,
+            top_k=args.top_k,
+            kl_temp=args.kl_temp,
+            ce_weight=args.ce_weight,
+            max_seq_len=args.max_seq_len,
+            seed=args.seed,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            lora_placement=args.lora_placement,
+            lora_scope=args.lora_scope,
+            snapshot_loop=args.snapshot_loop,
+            grad_checkpoint=not args.no_grad_checkpoint,
+            max_records=args.max_records,
+        )
+        meta = load_and_train_dory(args.model_dir, tcfg, device=args.device)
+        print(
+            f"Saved {meta['arm']} ({meta['adapter_kind']}) to {meta['out_path']} "
+            f"[trainable={meta['total_trainable_params']:,} FP32 params / {meta['fp32_mib']} MiB]"
+        )
         return 0
 
     return 2

@@ -1,0 +1,199 @@
+"""Unit tests for Wave 1 Dory 2.0 trainer (`blood_bench.dory_train`) and combined adapter serving."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+
+class _ByteTokenizer:
+    """Deterministic tiny byte-level tokenizer for CPU unit tests (vocab_size=128)."""
+
+    eos_ids = {0}
+
+    def encode(self, text: str) -> list[int]:
+        return [(ord(ch) % 126) + 1 for ch in text]
+
+    def decode(self, ids: list[int]) -> str:
+        return "".join(chr(max(32, min(126, i))) for i in ids)
+
+
+def _write_tiny_distill(path: Path, *, split: str = "train") -> Path:
+    records = [
+        {
+            "id": f"train-demo-{i}",
+            "kind": "train_task",
+            "split": split,
+            "family": "refinement",
+            "teacher_messages": [
+                {"role": "system", "content": "Blood v0.0.28 skill reference: use let, no ::, use .Some/.None."},
+                {"role": "user", "content": f"Write helper_{i}(x: u64) -> u64"},
+            ],
+            "student_messages": [
+                {"role": "system", "content": "Tiny Blood anchor."},
+                {"role": "user", "content": f"Write helper_{i}(x: u64) -> u64"},
+            ],
+            "target_completion": f"```blood\npub fn helper_{i}(x: u64) -> u64 {{ x + {i} }}\n```",
+        }
+        for i in range(2)
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    return path
+
+
+def test_iter_lora_targets_disjoint_vs_all() -> None:
+    pytest.importorskip("torch")
+    from blood_bench.dory_torch import DoryConfig, iter_lora_targets
+
+    cfg = DoryConfig()
+    disjoint_all = iter_lora_targets(cfg, placement="disjoint", scope="all")
+    overlapping_all = iter_lora_targets(cfg, placement="all", scope="all")
+    disjoint_rec = iter_lora_targets(cfg, placement="disjoint", scope="recurrent")
+
+    # Disjoint placement must NEVER touch any linear_attention (GDP) layer.
+    gdp_indices = {i for i, t in enumerate(cfg.layer_types) if t == "linear_attention"}
+    for key, _, _ in disjoint_all:
+        layer_idx = int(key.split(".")[1])
+        assert layer_idx not in gdp_indices
+
+    # Overlapping placement strictly expands disjoint with GDP projections.
+    assert len(overlapping_all) > len(disjoint_all)
+    assert any(int(k.split(".")[1]) in gdp_indices for k, _, _ in overlapping_all)
+
+    # Recurrent scope restricts strictly to layers 14..37.
+    assert len(disjoint_rec) < len(disjoint_all)
+    for key, _, _ in disjoint_rec:
+        layer_idx = int(key.split(".")[1])
+        assert cfg.n_input_layers <= layer_idx < cfg.n_input_layers + cfg.n_recurrent_layers
+
+
+def test_dory_train_refuses_non_train_records(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    from blood_bench.dory_torch import DoryTorchModel
+    from blood_bench.dory_train import DoryTrainConfig, train_dory_adapter
+
+    bad_distill = _write_tiny_distill(tmp_path / "bad.jsonl", split="eval")
+    model = DoryTorchModel.tiny(seed=0)
+    with pytest.raises(ValueError, match="non-train record"):
+        train_dory_adapter(
+            model,
+            _ByteTokenizer(),
+            DoryTrainConfig(
+                arm="o",
+                out_path=tmp_path / "o.safetensors",
+                distill_path=bad_distill,
+                loss="ce",
+                passes=2,
+                epochs=1,
+                grad_checkpoint=False,
+            ),
+        )
+
+
+def test_dory_train_all_wave1_arms_and_combined_serving(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from blood_bench.dory_server import (
+        TorchDoryBackend,
+        handle_chat_completion,
+        load_safetensors_with_meta,
+        parse_adapter_spec,
+    )
+    from blood_bench.dory_torch import DORY_GDP_SITES, DoryTorchModel
+    from blood_bench.dory_train import DoryTrainConfig, train_dory_adapter
+
+    distill = _write_tiny_distill(tmp_path / "distill.jsonl", split="train")
+    skill_file = tmp_path / "SKILL.md"
+    skill_file.write_text("# Blood v0.0.28\nUse let, no ::, use .Some/.None.\n", encoding="utf-8")
+
+    model = DoryTorchModel.tiny(seed=3)
+    base_embed_before = model.embed_tokens.weight.detach().clone()
+    tok = _ByteTokenizer()
+
+    # 1. Zero-gradient S0_snapshot
+    snap_path = tmp_path / "s0_snapshot.safetensors"
+    snap_meta = train_dory_adapter(
+        model,
+        tok,
+        DoryTrainConfig(
+            arm="s0_snapshot",
+            out_path=snap_path,
+            skill_path=skill_file,
+            passes=2,
+        ),
+    )
+    assert snap_meta["total_trainable_params"] == 0
+    assert snap_meta["s0_params"] == len(DORY_GDP_SITES) * 4 * 4 * 4
+    snap_tensors, _ = load_safetensors_with_meta(snap_path)
+    assert set(snap_tensors.keys()) == {f"p{s}" for s in DORY_GDP_SITES}
+
+    # 2. Train each Wave 1 arm (both KL and CE covered)
+    arms_spec = [
+        ("s0", "ce", tmp_path / "s0.safetensors", "s0"),
+        ("o", "kl", tmp_path / "o.safetensors", "s_offset"),
+        ("s0+o", "kl", tmp_path / "s0_o.safetensors", "bundle"),
+        ("d", "ce", tmp_path / "d.safetensors", "lora"),
+        ("o+d", "kl", tmp_path / "o_d.safetensors", "bundle"),
+        ("s0+o+d", "ce", tmp_path / "s0_o_d.safetensors", "bundle"),
+    ]
+    for arm, loss_mode, out_p, expected_kind in arms_spec:
+        meta = train_dory_adapter(
+            model,
+            tok,
+            DoryTrainConfig(
+                arm=arm,
+                out_path=out_p,
+                distill_path=distill,
+                loss=loss_mode,
+                passes=2,
+                epochs=1,
+                grad_accum=1,
+                top_k=16,
+                lora_rank=2,
+                lora_alpha=4.0,
+                lora_scope="recurrent",
+                grad_checkpoint=False,
+                max_seq_len=256,
+            ),
+        )
+        assert meta["adapter_kind"] == expected_kind
+        assert out_p.is_file()
+        assert out_p.with_suffix(".meta.json").is_file()
+        assert meta["total_trainable_params"] > 0
+
+    # Frozen base weights must never be modified by adapter training.
+    assert torch.equal(base_embed_before, model.embed_tokens.weight)
+
+    # 3. Serve standalone, bundle, and '+' composite adapters on one TorchDoryBackend
+    specs = tuple(
+        parse_adapter_spec(s)
+        for s in (
+            f"snap=s0:{snap_path}",
+            f"o_only=s_offset:{tmp_path / 'o.safetensors'}",
+            f"d_only=lora:{tmp_path / 'd.safetensors'}",
+            f"s0_o_bundle=bundle:{tmp_path / 's0_o.safetensors'}",
+            f"o_d_bundle=bundle:{tmp_path / 'o_d.safetensors'}",
+            f"o_d_comp=s_offset:{tmp_path / 'o.safetensors'}+lora:{tmp_path / 'd.safetensors'}",
+            f"all_comp=s0:{tmp_path / 's0.safetensors'}+s_offset:{tmp_path / 'o.safetensors'}+lora:{tmp_path / 'd.safetensors'}",
+        )
+    )
+    backend = TorchDoryBackend(
+        str(tmp_path),
+        adapters=specs,
+        device="cpu",
+        model=model,
+        tokenizer=tok,
+    )
+    for name in ("snap", "o_only", "d_only", "s0_o_bundle", "o_d_bundle", "o_d_comp", "all_comp"):
+        status, resp = handle_chat_completion(
+            {
+                "model": f"dory-k2:{name}",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 3,
+                "temperature": 0.0,
+            },
+            backend,
+        )
+        assert status == 200
+        assert resp["usage"]["completion_tokens"] <= 3
