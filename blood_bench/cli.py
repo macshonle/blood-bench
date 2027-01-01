@@ -196,13 +196,13 @@ def main(argv: list[str] | None = None) -> int:
 
     p_tr = sub.add_parser(
         "train-dory",
-        help="Train or snapshot a Wave 1 Dory 2.0 adapter (s0_snapshot, s0, o, s0+o, d, o+d, s0+o+d)",
+        help="Train or snapshot a Wave 1 Dory 2.0 adapter (s0_snapshot, s0, o, s0+o, d, s0+d, o+d, s0+o+d)",
     )
     p_tr.add_argument("--model-dir", required=True, help="Local Dory 2.0 checkpoint folder or HF repo ID")
     p_tr.add_argument(
         "--arm",
         required=True,
-        choices=["s0_snapshot", "s0", "o", "s0+o", "d", "o+d", "s0+o+d"],
+        choices=["s0_snapshot", "s0", "o", "s0+o", "d", "s0+d", "o+d", "s0+o+d"],
         help="Wave 1 adapter arm to capture or train",
     )
     p_tr.add_argument("--out", type=Path, required=True, help="Output .safetensors path (also writes .meta.json)")
@@ -250,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ntr = sub.add_parser(
         "train-nemotron",
-        help="Train or snapshot a Wave 2 Nemotron 3 Nano Mamba-2/LoRA adapter (s0_snapshot, s0, o, s0+o, d, o+d, s0+o+d)",
+        help="Train or snapshot a Wave 2 Nemotron 3 Nano Mamba-2/LoRA adapter (s0_snapshot, s0, o, s0+o, d, s0+d, o+d, s0+o+d)",
     )
     p_ntr.add_argument(
         "--model-dir",
@@ -260,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ntr.add_argument(
         "--arm",
         required=True,
-        choices=["s0_snapshot", "s0", "o", "s0+o", "d", "o+d", "s0+o+d"],
+        choices=["s0_snapshot", "s0", "o", "s0+o", "d", "s0+d", "o+d", "s0+o+d"],
     )
     p_ntr.add_argument("--out", type=Path, required=True)
     p_ntr.add_argument("--distill-path", type=Path, default=Path("runs/blood_v0_0_28_distill.jsonl"))

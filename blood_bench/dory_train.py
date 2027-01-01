@@ -44,7 +44,7 @@ from .dory_torch import (
 )
 from .telemetry import RunTelemetryTracker
 
-VALID_ARMS: tuple[str, ...] = ("s0_snapshot", "s0", "o", "s0+o", "d", "o+d", "s0+o+d")
+VALID_ARMS: tuple[str, ...] = ("s0_snapshot", "s0", "o", "s0+o", "d", "s0+d", "o+d", "s0+o+d")
 
 
 @dataclass(frozen=True)
