@@ -629,11 +629,14 @@ class TorchDoryBackend(BaseDoryBackend):
         torch = self._torch
         mib = 1024.0 * 1024.0
         if self._device.type == "cuda" and torch.cuda.is_available():
+            from .dory_torch import fla_chunk_gdr_available
+
             idx = self._device.index if self._device.index is not None else torch.cuda.current_device()
             free_b, total_b = torch.cuda.mem_get_info(idx)
             return {
                 "kind": "cuda_wsl2" if is_wsl2() else "cuda_linux",
                 "device": torch.cuda.get_device_name(idx),
+                "fla_chunk_gdr": fla_chunk_gdr_available(),
                 "allocated_mib": round(torch.cuda.memory_allocated(idx) / mib, 2),
                 "peak_allocated_mib": round(torch.cuda.max_memory_allocated(idx) / mib, 2),
                 "reserved_mib": round(torch.cuda.memory_reserved(idx) / mib, 2),

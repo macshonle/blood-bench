@@ -293,3 +293,54 @@ def test_dory_torch_cached_decode_and_adapters(tmp_path: Path) -> None:
         )
         assert status == 200
         assert resp["usage"]["completion_tokens"] <= 3
+
+
+def test_dory_torch_fla_matches_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("fla")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for fla Triton chunk_gated_delta_rule kernel")
+
+    from blood_bench.dory_torch import DORY_GDP_SITES, DoryConfig, DoryTorchModel, _GDPCache
+
+    # Use realistic GDP head dimensions (dk=64, dv=32) so Triton tile sizes are exercised.
+    cfg = DoryConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=64,
+        linear_value_head_dim=32,
+        loop_conditioning_hidden_size=16,
+        loop_adapter_rank=8,
+    )
+    torch.manual_seed(11)
+    model = DoryTorchModel(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+    ids = torch.randint(0, cfg.vocab_size, (1, 17), device="cuda", dtype=torch.long)
+
+    s0 = {f"p{site}": torch.randn(4, 32, 64, device="cuda", dtype=torch.float32) * 0.05 for site in DORY_GDP_SITES}
+    s_offset = {
+        f"p{site}": torch.randn(4, 32, 64, device="cuda", dtype=torch.float32) * 0.05 for site in DORY_GDP_SITES
+    }
+
+    for k in (2, 4):
+        model.set_loops(k)
+        with torch.inference_mode():
+            monkeypatch.setenv("BLOOD_BENCH_DISABLE_FLA", "1")
+            ref_cache = model.make_cache(s0=s0)
+            ref_logits = model(ids, passes=k, cache=ref_cache, s_offset=s_offset)
+
+            monkeypatch.delenv("BLOOD_BENCH_DISABLE_FLA", raising=False)
+            fla_cache = model.make_cache(s0=s0)
+            fla_logits = model(ids, passes=k, cache=fla_cache, s_offset=s_offset)
+
+        assert torch.allclose(ref_logits.float(), fla_logits.float(), atol=5e-2, rtol=2e-2)
+        for key, ref_slot in ref_cache.slots.items():
+            if isinstance(ref_slot, _GDPCache) and ref_slot.state is not None:
+                fla_slot = fla_cache.slots[key]
+                assert isinstance(fla_slot, _GDPCache) and fla_slot.state is not None
+                assert torch.allclose(ref_slot.state, fla_slot.state, atol=5e-2, rtol=2e-2)

@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
 from torch import nn
@@ -30,6 +31,27 @@ from torch.nn import functional as F
 DORY_GDP_SITES: tuple[int, ...] = (15, 17, 19, 22, 24, 26, 29, 31, 33, 36, 38)
 _DEFAULT_LAYOUT = "DFDFDAFDFDFDAFDFDFDAFDFDFDAFDFDFDAFDFDFDFDAFDFDFDFDF"
 _KIND_MAP = {"D": "linear_attention", "F": "mlp", "A": "full_attention"}
+
+_FLA_CHUNK_GDR_UNSET = object()
+_FLA_CHUNK_GDR: Any = _FLA_CHUNK_GDR_UNSET
+
+
+def _get_fla_chunk_gdr() -> Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None:
+    """Lazily import MIT `flash-linear-attention` chunk_gated_delta_rule if installed."""
+    global _FLA_CHUNK_GDR
+    if _FLA_CHUNK_GDR is _FLA_CHUNK_GDR_UNSET:
+        try:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+            _FLA_CHUNK_GDR = chunk_gated_delta_rule
+        except Exception:
+            _FLA_CHUNK_GDR = None
+    return _FLA_CHUNK_GDR
+
+
+def fla_chunk_gdr_available() -> bool:
+    """Return True when the optional `fla` fused Triton kernel is importable and enabled."""
+    return os.environ.get("BLOOD_BENCH_DISABLE_FLA") != "1" and _get_fla_chunk_gdr() is not None
 
 
 @dataclass
@@ -208,7 +230,7 @@ class _GDP(nn.Module):
         k_exp = k.repeat_interleave(hv // hk, dim=-2).float()
 
         interval = F.softplus(self.a_proj(x).float() + self.dt_bias.float())
-        decay = torch.exp(-self.A_log.float().exp() * interval)
+        log_decay = -self.A_log.float().exp() * interval
         beta = self.b_proj(x).sigmoid().reshape(batch, length, m, hv, 1).float()
 
         if cache is not None and cache.state is not None:
@@ -218,14 +240,56 @@ class _GDP(nn.Module):
         else:
             state = x.new_zeros((batch, hv, dv, dk), dtype=torch.float32)
 
+        fla_fn = (
+            _get_fla_chunk_gdr()
+            if (
+                length > 1
+                and x.is_cuda
+                and dk >= 16
+                and dv >= 16
+                and os.environ.get("BLOOD_BENCH_DISABLE_FLA") != "1"
+            )
+            else None
+        )
+
         if length == 1:
+            decay = torch.exp(log_decay)
             state = state * decay[:, 0, :, None, None]
             for step in range(m):
                 key = k_exp[:, 0, step, :, None, :]
                 residual = v[:, 0, step] - (state * key).sum(-1)
                 state = state + (residual * beta[:, 0, step]).unsqueeze(-1) * key
             out_f = (state * q_exp[:, 0, :, None, :]).sum(-1).unsqueeze(1)
+        elif fla_fn is not None:
+            # Map m-step Householder GDP onto fla's chunked gated delta rule over length*m virtual steps:
+            # decay is applied only on step 0 of each token (log_decay <= 0, 0 on steps 1..m-1),
+            # and query readout is taken after the final Householder step (index m - 1).
+            q_virt = x.new_zeros((batch, length, m, hv, dk))
+            q_virt[:, :, m - 1] = q_exp.to(x.dtype)
+            q_fla = q_virt.reshape(batch, length * m, hv, dk).contiguous()
+            k_fla = k_exp.to(x.dtype).reshape(batch, length * m, hv, dk).contiguous()
+            v_fla = v.to(x.dtype).reshape(batch, length * m, hv, dv).contiguous()
+            g_virt = torch.zeros((batch, length, m, hv), device=x.device, dtype=torch.float32)
+            g_virt[:, :, 0] = log_decay
+            g_fla = g_virt.reshape(batch, length * m, hv).contiguous()
+            beta_fla = beta.squeeze(-1).reshape(batch, length * m, hv).contiguous()
+            init_state = state.transpose(-1, -2).contiguous()
+            out_virt, final_state = fla_fn(
+                q_fla,
+                k_fla,
+                v_fla,
+                g_fla,
+                beta_fla,
+                scale=1.0,
+                initial_state=init_state,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=False,
+            )
+            out_f = out_virt[:, m - 1 :: m].float()
+            assert final_state is not None
+            state = final_state.transpose(-1, -2).float().contiguous()
         else:
+            decay = torch.exp(log_decay)
             outputs = []
             for t in range(length):
                 state = state * decay[:, t, :, None, None]
