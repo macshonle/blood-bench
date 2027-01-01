@@ -14,6 +14,21 @@ from blood_bench.nemotron_hooks import (
 from blood_bench.nemotron_state import forward_logits
 
 
+class CheckpointedMixerBlock(torch.nn.Module):
+    """Checkpoint the mixer directly, without HF's block checkpoint helper."""
+
+    def __init__(self, layer):
+        super().__init__()
+        self.block_type = layer.block_type
+        self.norm = layer.norm
+        self.mixer = layer.mixer
+
+    def forward(self, hidden_states, **kwargs):
+        from torch.utils.checkpoint import checkpoint
+
+        return hidden_states + checkpoint(self.mixer, self.norm(hidden_states), use_reentrant=False)
+
+
 class HFShape(torch.nn.Module):
     """A wrapper with no first-class adapter parameters on its forward signature."""
 
@@ -107,6 +122,132 @@ def test_hf_cache_prefill_and_two_generation_steps():
             for chunk in (ids[:, :3], ids[:, 3:4], ids[:, 4:])
         ]
         torch.testing.assert_close(torch.cat(pieces, dim=1), full, atol=1e-5, rtol=1e-4)
+
+
+def _enable_checkpointing(model, reentrant):
+    options = {"use_reentrant": reentrant}
+    if hasattr(model, "activation_checkpointing_enable"):
+        model.activation_checkpointing_enable(activation_checkpointing_kwargs=options)
+    else:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=options)
+
+
+def _hook_state(model):
+    return [
+        (id(m), m.training, tuple(m._forward_pre_hooks), tuple(m._forward_hooks),
+         getattr(m, "_gradient_checkpointing_func", None))
+        for m in model.modules()
+    ]
+
+
+@pytest.mark.parametrize("mode", ["mixer", "hf", "hf_reentrant"])
+@pytest.mark.parametrize("use_s0,use_o", [(True, False), (False, True), (True, True)])
+def test_hf_checkpoint_replays_states_and_matches_all_gradients(mode, use_s0, use_o):
+    model = _native_hf().train().requires_grad_(False)
+    sites = discover_mamba2_sites(model)
+    ids = torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]])
+    adapter = NemotronStateAdapter(sites, use_s0=use_s0, use_o=use_o)
+    with torch.no_grad():
+        for i, param in enumerate(adapter.parameters()):
+            param.fill_(0.03 * (i + 1))
+    kwargs = {"s0": adapter.s0_dict, "s_offset": adapter.o_dict}
+    expected = forward_logits(model, ids, **kwargs)
+    expected[..., 9].sum().backward()
+    gradients = {key: p.grad.clone() for key, p in adapter.named_parameters()}
+    adapter.zero_grad(set_to_none=True)
+
+    if mode == "mixer":
+        for site in sites:
+            model.model.layers[site.layer_idx] = CheckpointedMixerBlock(model.model.layers[site.layer_idx])
+    else:
+        _enable_checkpointing(model, mode == "hf_reentrant")
+    calls = []
+    for site in sites:
+        model.model.layers[site.layer_idx].mixer.register_forward_pre_hook(
+            lambda module, args: calls.append(module.layer_idx)
+        )
+    before = _hook_state(model)
+    actual = forward_logits(model, ids, **kwargs)
+    assert torch.equal(actual, expected)
+    assert _hook_state(model) == before
+    assert calls == [site.layer_idx for site in sites]
+    actual[..., 9].sum().backward()
+    # A detached or disabled checkpoint could have matching logits. Require
+    # real replay and nonzero gradients at every site, including the first.
+    assert all(calls.count(site.layer_idx) == 2 for site in sites)
+    assert _hook_state(model) == before
+    for key, param in adapter.named_parameters():
+        assert param.grad is not None and param.grad.abs().sum() > 0, key
+        torch.testing.assert_close(param.grad, gradients[key])
+    assert all(p.grad is None for p in model.parameters())
+
+
+def test_hf_checkpoint_pending_forwards_use_their_own_state():
+    model = _native_hf().train().requires_grad_(False)
+    _enable_checkpointing(model, False)
+    before = _hook_state(model)
+    ids = torch.tensor([[1, 2, 3, 4]])
+    sites = discover_mamba2_sites(model)
+    first = NemotronStateAdapter(sites, use_s0=True, use_o=False)
+    second = NemotronStateAdapter(sites, use_s0=False, use_o=True)
+    with torch.no_grad():
+        for p in second.parameters():
+            p.fill_(0.05)
+    base = forward_logits(model, ids)
+    out1 = forward_logits(model, ids, s0=first.s0_dict)
+    out2 = forward_logits(model, ids, s_offset=second.o_dict)
+    torch.testing.assert_close(base, out1)
+    assert not torch.allclose(out2, out1)
+    out2[..., 2].sum().backward()
+    assert all(p.grad is None for p in first.parameters())
+    second_grads = [p.grad.clone() for p in second.parameters()]
+    out1[..., 3].sum().backward()
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in first.parameters())
+    for p, grad in zip(second.parameters(), second_grads, strict=True):
+        torch.testing.assert_close(p.grad, grad)
+    torch.testing.assert_close(forward_logits(model, ids), base)
+    assert _hook_state(model) == before
+
+
+@pytest.mark.parametrize("fail_on", ["forward", "replay"])
+def test_hf_checkpoint_restores_hooks_and_mode_after_error(fail_on):
+    model = _native_hf().train().requires_grad_(False)
+    _enable_checkpointing(model, False)
+    sites = discover_mamba2_sites(model)
+    adapter = NemotronStateAdapter(sites, use_s0=True, use_o=True)
+    ids = torch.tensor([[1, 2, 3, 4]])
+    before = _hook_state(model)
+    base = forward_logits(model, ids)
+
+    def fail(module, args):
+        raise RuntimeError("interrupted mixer")
+
+    def adapted():
+        return forward_logits(model, ids, s0=adapter.s0_dict, s_offset=adapter.o_dict)
+
+    if fail_on == "replay":
+        pending = adapted()
+    mixer = model.model.layers[sites[-1].layer_idx].mixer
+    with mixer.in_proj.register_forward_pre_hook(fail), pytest.raises(RuntimeError, match="interrupted mixer"):
+        if fail_on == "replay":
+            pending[..., 9].sum().backward()
+        else:
+            adapted()
+    assert _hook_state(model) == before
+    torch.testing.assert_close(forward_logits(model, ids), base)
+
+
+def test_hf_checkpoint_rejects_one_skipped_site_before_backward():
+    model = _native_hf().train().requires_grad_(False)
+    _enable_checkpointing(model, False)
+    sites = discover_mamba2_sites(model)
+    adapter = NemotronStateAdapter(sites, use_s0=True, use_o=True)
+    skipped = sites[-1]
+    model.model.layers[skipped.layer_idx].forward = lambda hidden_states, **kwargs: hidden_states
+    before = _hook_state(model)
+    with pytest.raises(NotImplementedError, match=f"bypassed.*{skipped.key}"):
+        forward_logits(model, torch.tensor([[1, 2, 3]]), s0=adapter.s0_dict, s_offset=adapter.o_dict)
+    assert _hook_state(model) == before
 
 
 def test_unsupported_or_skipped_mixer_fails_closed():

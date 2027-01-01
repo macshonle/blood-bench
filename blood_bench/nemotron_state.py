@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 from contextlib import ExitStack
+from copy import copy
 from typing import Any
 
 import torch
@@ -24,7 +25,7 @@ from .nemotron_hooks import (
 )
 
 
-class _StateReadout:
+class _StateReadout(nn.Module):
     """Per-forward hooks on the native HF projection and pre-gate readout."""
 
     def __init__(
@@ -35,6 +36,7 @@ class _StateReadout:
         offset: torch.Tensor | None,
         cache: Any,
     ) -> None:
+        super().__init__()
         self.site = site
         self.s0 = s0
         self.offset = offset
@@ -78,13 +80,41 @@ class _StateReadout:
                 if width:
                     self.tail = previous[:, -groups * n:, -width:].clone()
 
-    def install(self, stack: ExitStack) -> None:
+    def install(self, layers: nn.ModuleList, stack: ExitStack) -> None:
+        if not torch.is_grad_enabled():
+            self._install_hooks(stack)
+            return
+        # A checkpoint retains the callable it must replay (the mixer, or
+        # HF's enclosing block.forward). Give both a per-forward binding to
+        # this adapter. Only copy the module registry, never the weights.
+        index = self.site.layer_idx
+        block = copy(layers[index])
+        block._modules = block._modules.copy()
+        block.mixer = self
+        stack.callback(layers.__setitem__, index, layers[index])
+        layers[index] = block
+
+    def forward(self, *args, **kwargs):
+        # PyTorch can interrupt recomputation as soon as the last required
+        # tensor is saved. Release both hooks and partial captures on exit.
+        with ExitStack() as stack:
+            stack.callback(setattr, self, "projection", None)
+            self._install_hooks(stack)
+            return self.mixer(*args, **kwargs)
+
+    def _install_hooks(self, stack: ExitStack) -> None:
         if isinstance(self.mixer, NemotronMamba2Mixer):
             # The native fixture may sit behind an HF-shaped forward() that
             # doesn't accept any state kwargs. Inject at its mixer directly.
             handle = self.mixer.register_forward_pre_hook(self._inject, with_kwargs=True)
             stack.callback(handle.remove)
         else:
+            # HF's fused training kernel includes the gated norm and skips its
+            # hooks. Select the decomposed path only on this dropout-free
+            # mixer, preserving gradients and all other modules' training mode.
+            if self.mixer.training:
+                stack.callback(setattr, self.mixer, "training", True)
+                self.mixer.training = False
             stack.callback(self.mixer.in_proj.register_forward_hook(self._capture).remove)
             stack.callback(self.mixer.norm.register_forward_pre_hook(self._readout).remove)
 
@@ -97,7 +127,7 @@ class _StateReadout:
 
     def _readout(self, module, args):
         projected, self.projection = self.projection, None
-        if projected is None or not args or self.called:
+        if projected is None or not args:
             raise NotImplementedError(f"Unexpected projection/readout sequence at {self.site.key}")
         self.called = True
         if self.s0 is None and self.offset is None:
@@ -150,11 +180,9 @@ def forward_logits(
     s_offset: dict[str, torch.Tensor] | None = None,
     cache: Any | None = None,
 ) -> torch.Tensor:
-    """Run an unpadded sequence with state applied once per mixer and per forward."""
+    """Run an unpadded sequence with state applied on each mixer invocation, including replay."""
     adapters = []
     if s0 is not None or s_offset is not None:
-        if model.training and getattr(model, "is_gradient_checkpointing", False):
-            raise NotImplementedError("Disable gradient checkpointing while using temporary state hooks")
         layers = _get_layers(model)
         sites = discover_mamba2_sites(model)
         if not sites:
@@ -187,7 +215,7 @@ def forward_logits(
 
     with ExitStack() as stack:
         for adapter in adapters:
-            adapter.install(stack)
+            adapter.install(layers, stack)
         output = model(input_ids=input_ids, **kwargs)
     missed = [adapter.site.key for adapter in adapters if not adapter.called]
     if missed:
