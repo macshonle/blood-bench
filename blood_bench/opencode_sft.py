@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -14,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .control_tasks import CONTROL_OPENCODE_TOOLS
-from .plan_tasks import OPENCODE_PLAN_TOOLS_NO_SKILL, parse_plan_json
+from .plan_tasks import OPENCODE_PLAN_TOOLS_NO_SKILL, OPENCODE_PLAN_TOOLS_WITH_SKILL, parse_plan_json
 from .supervision import supervised_turns
 
 DEFAULT_DATASET_ID = "nvidia/Nemotron-SFT-OpenCode-v1"
@@ -24,6 +25,12 @@ PLAN_CATEGORIES = {"planning_and_task_structuring", "architecture_and_design", "
 PLAN, BUILD = "opencode_plan", "opencode_build"
 _BLOOD = re.compile(r"\bblood\b|blood_bench|\bbench_task\b", re.I)
 _MUTATIONS = {"edit", "write", "bash", "shell"}
+_READ_ALIASES = {"read_file": "read", "list": "glob", "find_files": "glob",
+                 "search": "grep", "ripgrep": "grep"}
+# The agent_skills split can read named guides. Keep the runtime schema,
+# without advertising a target-language guide in non-Blood supervision.
+_SKILL = copy.deepcopy(next(t for t in OPENCODE_PLAN_TOOLS_WITH_SKILL if t["function"]["name"] == "skill"))
+_SKILL["function"]["parameters"]["properties"]["name"]["description"] = "Installed skill name."
 _WORKSPACE = re.compile(r"^/workspace/data/swe/generated/[^/]+/[a-f\d-]{36}/")
 
 
@@ -79,11 +86,18 @@ def _has_blood_contamination(value: object) -> bool:
     return False
 
 
+def _tool_name(raw: str) -> str:
+    name = raw.strip().lower()
+    return _READ_ALIASES.get(name, name)
+
+
 def _action(call: dict, palette: dict, plan: bool, index: int) -> dict:
     fn = call.get("function") or {}
-    name = str(fn.get("name", "")).strip().lower()
+    name = _tool_name(fn.get("name", ""))
     if plan and name in _MUTATIONS:
         raise ValueError("plan_mutation")
+    if name == "question":
+        raise ValueError("question_tool")
     args = fn.get("arguments")
     if isinstance(args, str):
         try:
@@ -98,6 +112,8 @@ def _action(call: dict, palette: dict, plan: bool, index: int) -> dict:
         args.pop("description", None)
     if name not in palette:
         raise ValueError("unsupported_tool")
+    # Aliases must satisfy the destination schema exactly. Never invent a
+    # glob for a directory listing or discard search options.
     if "filePath" in args:
         if "path" in args:
             raise ValueError("ambiguous_path")
@@ -114,6 +130,10 @@ def _action(call: dict, palette: dict, plan: bool, index: int) -> dict:
             raise ValueError("invalid_arguments")
         elif re.search(r"</?(?:parameter|function|tool_call)\b", value):
             raise ValueError("ambiguous_xml")
+    if name == "skill" and not re.fullmatch(r"[\w-]+", args["name"]):
+        raise ValueError("invalid_arguments")
+    if name == "read" and args.get("limit", 1) > 500:
+        raise ValueError("invalid_arguments")
     if "path" in args:
         path = _WORKSPACE.sub("", args["path"]).removeprefix("/workspace/")
         if not path or path.startswith("/") or ".." in PurePosixPath(path).parts or "\\" in path:
@@ -134,40 +154,46 @@ def _valid_plan(text: str) -> bool:
                 and isinstance(plan.get("verification_cmd"), str) and plan["verification_cmd"].strip())
 
 
-def _trajectory(rec: dict, mode: str) -> tuple[list[dict], list[dict], int]:
+def _trajectory(rec: dict, mode: str, *, require_plan_json: bool = False) -> tuple[list[dict], list[dict], int]:
     plan = mode == PLAN
-    tools = OPENCODE_PLAN_TOOLS_NO_SKILL if plan else CONTROL_OPENCODE_TOOLS
+    tools = [*OPENCODE_PLAN_TOOLS_NO_SKILL, _SKILL] if plan else CONTROL_OPENCODE_TOOLS
     palette = {t["function"]["name"]: t["function"]["parameters"] for t in tools}
     # Discard upstream system instructions advertising tools absent from this harness.
-    system = ("Inspect the workspace with read-only tools. Return a plan-json object with "
-              "files_to_modify, steps (file and summary), and verification_cmd." if plan else
-              "Use the workspace tools to implement the requested changes. Use relative paths.")
+    system = "Use the workspace tools to implement the requested changes. Use relative paths."
+    if plan:
+        system = "Inspect the workspace with read-only tools. "
+        system += ("Return a plan-json object with files_to_modify, steps (file and summary), and verification_cmd."
+                   if require_plan_json else "Describe your proposed plan.")
     messages = [{"role": "system", "content": system}]
     pending = {}
     names = []
     for i, message in enumerate(rec["messages"]):
         role = message.get("role")
         value = message.get("content") or ""
+        if message.get("function_call") or (role != "assistant" and message.get("tool_calls")):
+            raise ValueError("invalid_call")
         if role == "system" and i == 0:
             continue
         if role == "tool":
             for result in value if isinstance(value, list) else [value]:
                 cid = message.get("tool_call_id")
+                tool_name = message.get("name")
                 if isinstance(result, dict):
                     cid = result.get("toolCallId", cid)
+                    tool_name = result.get("toolName", tool_name)
                     result = result.get("output", result)
                     if isinstance(result, dict) and "value" in result:
                         result = result["value"]
                 if not cid and len(pending) == 1:
                     cid = next(iter(pending))
-                if cid not in pending:
+                if cid not in pending or (plan and tool_name and _tool_name(tool_name) != pending[cid]):
                     raise ValueError("unmatched_tool_result")
                 messages.append({"role": "tool", "tool_call_id": cid, "name": pending.pop(cid),
                                  "content": result if isinstance(result, str) else _canonical(result)})
             continue
         if pending or role not in ("user", "assistant") or not isinstance(value, str):
             raise ValueError("invalid_turn_order")
-        if role == "assistant" and re.search(r"<(?:tool_call|function=)|\"name\"\s*:\s*\"(?:edit|write|bash|shell)\"", value, re.I):
+        if role == "assistant" and re.search(r"<(?:tool_call|function=)|\"name\"\s*:\s*\"(?:edit|write|bash|shell|question)\"", value, re.I):
             raise ValueError("unstructured_action")
         entry = {"role": role, "content": value}
         for call in message.get("tool_calls") or []:
@@ -182,8 +208,15 @@ def _trajectory(rec: dict, mode: str) -> tuple[list[dict], list[dict], int]:
         raise ValueError("no_actions")
     if messages[1]["role"] != "user" or messages[-1]["role"] != "assistant":
         raise ValueError("invalid_turn_order")
-    if plan and (pending or not _valid_plan(messages[-1]["content"])):
-        raise ValueError("missing_structured_plan")
+    if plan:
+        if pending:
+            raise ValueError("missing_tool_result")
+        if not messages[-1]["content"].strip():
+            raise ValueError("empty_plan")
+        if require_plan_json and not _valid_plan(messages[-1]["content"]):
+            raise ValueError("missing_structured_plan")
+        if "skill" not in names:
+            tools = OPENCODE_PLAN_TOOLS_NO_SKILL
     if not plan and not set(names) & {"edit", "write", "shell"}:
         raise ValueError("no_build_actions")
     return messages, tools, len(names)
@@ -210,6 +243,7 @@ def export_opencode_slice(
     slice_name: str, train_out: Path, holdout_out: Path, tokenizer: Any,
     max_train: int = 2000, max_holdout: int = 500, holdout_fraction: float = 0.005,
     max_seq_len: int = 2048, salt: str = "blood-bench-opencode-v2",
+    require_plan_json: bool = False,
 ) -> SliceSummary:
     """Select deterministic variants from a common input population, independent of input order."""
     if slice_name not in (BUILD, PLAN) or not 0 < holdout_fraction < 1:
@@ -218,11 +252,11 @@ def export_opencode_slice(
         raise ValueError("Require positive limits and separate output paths")
     with tempfile.TemporaryFile(mode="w+b") as spool:
         return _select(records, slice_name, train_out, holdout_out, tokenizer, max_train,
-                       max_holdout, holdout_fraction, max_seq_len, salt, spool)
+                       max_holdout, holdout_fraction, max_seq_len, salt, spool, require_plan_json)
 
 
 def _select(records, slice_name, train_out, holdout_out, tokenizer, max_train,
-            max_holdout, holdout_fraction, max_seq_len, salt, spool) -> SliceSummary:
+            max_holdout, holdout_fraction, max_seq_len, salt, spool, require_plan_json) -> SliceSummary:
     # Keep only ranks and offsets in memory. Never execute upstream commands.
     counts = Counter(eligible=0)
     groups: dict[str, tuple[str, int]] = {}
@@ -247,7 +281,7 @@ def _select(records, slice_name, train_out, holdout_out, tokenizer, max_train,
             if mode != slice_name:
                 counts["other_mode"] += 1
                 continue
-            messages, tools, actions = _trajectory(rec, mode)
+            messages, tools, actions = _trajectory(rec, mode, require_plan_json=require_plan_json)
             item = {"id": uid, "uuid": uid, "family_id": group, "slice": mode, "subset": subset,
                     "messages": messages, "tools": tools, "tool_calls": actions}
             examples = supervised_turns(tokenizer, item, max_seq_len=max_seq_len)

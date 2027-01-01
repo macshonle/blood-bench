@@ -80,7 +80,20 @@ The proposed external source is `nvidia/Nemotron-SFT-OpenCode-v1` at revision `5
 
 The revised exporter scans structured arguments and tool results, translates paths and renders every supervised turn with the model tokenizer and tool schema. It selects one variant per normalized base question. A planning category reserves the group for Plan across a common source population, even if no eligible variant remains. Each assistant target receives its own loss with the preceding turns masked. Compare the same source revision, subsets, salt and budgets across exports.
 
-**Local replay of 621 ordered records.** With the Dory tokenizer, 2,048-token limit and 0.5% holdout, Build had seven training groups and no holdout. Plan had no eligible trajectories. The exporter refused both. Among the 54 Plan-category rows, 50 used unsupported tools, three lacked actions and one attempted mutation. A sensitivity run at 8,192 tokens and a 5% holdout yielded 45 Build training groups with 248 actions and one held-out group with four actions. The single group cannot establish generalization. Collect and validate sufficient protocol-compatible examples before training either arm.
+Plan SFT accepts a nonempty prose response after completed read-only calls. Use `--require-plan-json` to require the benchmark structure. The evaluation rubric stays fixed. Map `read_file` to `read`, `list` and `find_files` to `glob`, and `search` and `ripgrep` to `grep` only with compatible arguments. For named guide lookups, use Plan's existing read-only `skill` schema with a language-neutral description. Exclude `question`, mutations and unsupported calls. These checks validate recorded actions and result pairing. They cannot verify the truth of a tool response or quality of a prose plan.
+
+**Local replay of 621 complete rows** from the four ordered prefixes found 429 UUIDs and exactly disjoint normalized question sets (31 Plan, 193 Build, intersection 0). First-failure counts include 54 Plan candidates (26 question calls, 14 other unsupported tools, 10 mutations, three without actions) and 567 Build candidates (197 question calls, 156 other unsupported tools, 81 without actions, 19 without Build actions, one invalid argument list). That leaves one Plan and 113 Build rows before token filtering. None of the five aliases occurred in this sample.
+
+| Dory context / holdout | Mode | Over budget | Eligible rows | Duplicate variants | Train / holdout groups | Train / holdout calls |
+|---|---|---:|---:|---:|---:|---:|
+| 2,048 / 0.5% | Plan | 1 | 0 | 0 | 0 / 0 | 0 / 0 |
+| 2,048 / 0.5% | Build | 94 | 19 | 12 | 7 / 0 | 11 / 0 |
+| 8,192 / 5% | Plan | 1 | 0 | 0 | 0 / 0 | 0 / 0 |
+| 8,192 / 5% | Build | 14 | 99 | 53 | 45 / 1 | 248 / 4 |
+| 16,384 / 25% | Plan | 0 | 1 | 0 | 1 / 0 | 5 / 0 |
+| 16,384 / 25% | Build | 2 | 111 | 54 | 45 / 12 | 308 / 68 |
+
+The sole Plan trajectory uses one file read and four guide loads before a prose architecture proposal. Its longest supervised turn takes 14,255 tokens. The table includes pre-publication counts. The exporter refused every empty holdout, including all three Plan runs. Reversing the input preserved the published Build hashes. The larger settings are sensitivity checks. Expand the pinned sample and audit retained examples before training either arm.
 
 Run the following matrix separately for Plan and Build. Measure outcomes on both Blood and the corresponding Rust/Python controls.
 

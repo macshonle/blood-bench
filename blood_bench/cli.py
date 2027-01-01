@@ -329,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
     p_osft.add_argument("--max-holdout", type=int, default=500)
     p_osft.add_argument("--holdout-fraction", type=float, default=0.005)
     p_osft.add_argument("--max-seq-len", type=int, default=2048)
+    p_osft.add_argument("--require-plan-json", action="store_true",
+                        help="Require a structured benchmark plan in opencode_plan (default accepts prose)")
     p_osft.add_argument("--tokenizer", type=Path, default=Path("../dory2/model/tokenizer.json"),
                         help="Dory tokenizer JSON or local HF tokenizer directory")
     p_osft.add_argument("--revision", help="Override the pinned upstream dataset revision")
@@ -1228,6 +1230,7 @@ def main(argv: list[str] | None = None) -> int:
                 records, tokenizer=tokenizer, slice_name=args.slice, train_out=args.train_out,
                 holdout_out=args.holdout_out, max_train=args.max_train, max_holdout=args.max_holdout,
                 holdout_fraction=args.holdout_fraction, max_seq_len=args.max_seq_len, salt=args.salt,
+                require_plan_json=args.require_plan_json,
             )
         except EmptySliceError as exc:
             print(str(exc), file=sys.stderr)
