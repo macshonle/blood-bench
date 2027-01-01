@@ -1,0 +1,624 @@
+"""Self-contained MIT Wave 2 trainer for Nemotron 3 Nano (`NemotronH` Mamba-2 + MoE + Attention).
+
+Mirrors `blood_bench.dory_train` on top of `blood_bench.nemotron_hooks`,
+supporting both:
+- `TinyNemotronMamba2Model` for fast, deterministic local verification, and
+- Live Hugging Face `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16`
+  (`NemotronHForCausalLM`, 23 Mamba-2 sites = 12.06M FP32 params / 46.00 MiB per
+  `S0` or `O` state adapter) on a 96 GB RTX PRO 6000.
+
+Supported Wave 2 arms:
+- `s0_snapshot`: Zero-gradient capture of final Mamba-2 SSM states after running
+  `SKILL.md` once through the frozen model.
+- `s0`: Trainable initial Mamba-2 SSM states `S0`.
+- `o`: Trainable non-decaying Mamba-2 readout offsets `O` (`s_offset`).
+- `s0+o`: Joint `S0 + O`.
+- `d`: Standalone LoRA (`placement="disjoint"` targets Attention + MoE/MLP only;
+  `placement="all"` adds Mamba-2 `in_proj`/`out_proj` for overlap ablations).
+- `o+d`: Joint `O` + layer-disjoint LoRA `D`.
+- `s0+o+d`: Joint `S0 + O + D`.
+
+Accepts both Blood distillation JSONL (`teacher_messages`/`student_messages`/
+`target_completion`, supporting top-k raw-logit KL or CE) and OpenCode SFT JSONL
+from `blood-bench export-opencode-sft` (`messages`, CE on final assistant turn).
+Hard-refuses any record where `split != "train"`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .dory_server import render_dory_chat
+from .dory_train import VALID_ARMS, _load_train_records, _student_messages_for_mode, save_safetensors_f32
+from .nemotron_hooks import (
+    NemotronStateAdapter,
+    TinyNemotronMamba2Model,
+    discover_mamba2_sites,
+    iter_nemotron_lora_targets,
+)
+from .telemetry import RunTelemetryTracker
+
+
+@dataclass(frozen=True)
+class NemotronTrainConfig:
+    arm: str
+    out_path: Path
+    distill_path: Path | None = None
+    skill_path: Path | None = None
+    loss: str = "kl"  # "kl" or "ce"
+    student_mode: str = "tiny_anchor"  # "tiny_anchor" or "no_anchor"
+    epochs: int = 4
+    lr: float = 2e-3
+    lora_lr: float | None = None
+    weight_decay: float = 0.0
+    grad_accum: int = 4
+    max_grad_norm: float = 1.0
+    warmup_ratio: float = 0.1
+    top_k: int = 64
+    kl_temp: float = 1.0
+    ce_weight: float = 0.1
+    max_seq_len: int = 2048
+    seed: int = 421
+    lora_rank: int = 8
+    lora_alpha: float = 16.0
+    lora_placement: str = "disjoint"  # "disjoint" or "all"
+    max_records: int = 0  # 0 = use all train records
+
+
+def _resolve_submodule(root: nn.Module, dotted: str) -> nn.Module:
+    cur: nn.Module = root
+    for part in dotted.split("."):
+        if part.isdigit():
+            cur = cur[int(part)]  # type: ignore[index]
+        else:
+            cur = getattr(cur, part)
+    return cur
+
+
+def _attach_lora_hooks(
+    model: nn.Module,
+    lora_params: dict[str, tuple[nn.Parameter, nn.Parameter, float]],
+) -> ExitStack:
+    """Attach non-invasive forward hooks for LoRA adapters `(A, B, scale)`."""
+    stack = ExitStack()
+    base = model
+    if not hasattr(model, "layers"):
+        base = getattr(model, "backbone", None) or getattr(model, "model", model)
+
+    for mod_key, (a_param, b_param, scale) in lora_params.items():
+        mod = _resolve_submodule(base, mod_key)
+
+        def _make_hook(a: nn.Parameter, b: nn.Parameter, s: float):
+            def _hook(_m: nn.Module, args: tuple[Any, ...], output: torch.Tensor) -> torch.Tensor:
+                x = args[0]
+                delta = ((x.float() @ a.t()) @ b.t()) * s
+                return output + delta.to(output.dtype)
+
+            return _hook
+
+        handle = mod.register_forward_hook(_make_hook(a_param, b_param, scale))
+        stack.callback(handle.remove)
+    return stack
+
+
+def _encode_messages_and_target(
+    tokenizer: Any,
+    rec: dict[str, Any],
+    *,
+    student_mode: str,
+    max_seq_len: int,
+    for_teacher: bool = False,
+) -> tuple[list[int], list[int]]:
+    """Encode either a Blood distillation record or an OpenCode SFT record."""
+    if "target_completion" in rec:
+        msgs = rec["teacher_messages"] if for_teacher else _student_messages_for_mode(rec["student_messages"], student_mode)
+        target_text = str(rec["target_completion"]).strip()
+    elif "messages" in rec:
+        raw_msgs = list(rec["messages"])
+        last_asst = max((i for i, m in enumerate(raw_msgs) if m.get("role") == "assistant"), default=-1)
+        if last_asst <= 0:
+            raise ValueError(f"OpenCode SFT record {rec.get('uuid')!r} has no assistant target turn")
+        msgs = raw_msgs[:last_asst]
+        target_text = str(raw_msgs[last_asst].get("content") or "").strip()
+    else:
+        raise ValueError("Training record must contain either 'target_completion' or 'messages'")
+
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        prompt_str = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        eos = getattr(tokenizer, "eos_token", "") or ""
+        target_str = target_text + eos
+    else:
+        prompt_str = render_dory_chat(msgs, enable_thinking=False, add_generation_prompt=True)
+        target_str = target_text + "<|im_end|>\n"
+
+    prompt_ids = list(tokenizer.encode(prompt_str))
+    target_ids = list(tokenizer.encode(target_str))
+    if not prompt_ids:
+        raise ValueError("Prompt encoded to 0 tokens")
+    if not target_ids:
+        raise ValueError("Target encoded to 0 tokens")
+    if max_seq_len > 0 and len(prompt_ids) + len(target_ids) > max_seq_len:
+        keep_target = max(32, max_seq_len - len(prompt_ids))
+        if len(prompt_ids) + keep_target > max_seq_len:
+            prompt_ids = prompt_ids[-(max_seq_len - keep_target) :]
+        target_ids = target_ids[:keep_target]
+    return prompt_ids, target_ids
+
+
+def _forward_logits(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    *,
+    s0: dict[str, torch.Tensor] | None = None,
+    s_offset: dict[str, torch.Tensor] | None = None,
+    cache: Any | None = None,
+) -> torch.Tensor:
+    if isinstance(model, TinyNemotronMamba2Model):
+        return model(input_ids, cache=cache, s0=s0, s_offset=s_offset)
+    # Live Hugging Face NemotronHForCausalLM path: forward returns CausalLMOutputWithPast.
+    kwargs: dict[str, Any] = {}
+    if cache is not None:
+        kwargs["cache_params"] = cache
+        kwargs["use_cache"] = True
+    out = model(input_ids=input_ids, **kwargs)
+    return out.logits if hasattr(out, "logits") else out
+
+
+def _precompute_nemotron_teacher_topk(
+    model: nn.Module,
+    tokenizer: Any,
+    records: list[dict[str, Any]],
+    *,
+    student_mode: str,
+    top_k: int,
+    max_seq_len: int,
+    chunk_size: int = 512,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Precompute frozen teacher top-k raw logits for every target token into CPU RAM."""
+    device = next(model.parameters()).device
+    cached: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    with torch.inference_mode():
+        for rec in records:
+            t_prompt, t_target = _encode_messages_and_target(
+                tokenizer, rec, student_mode=student_mode, max_seq_len=0, for_teacher=True
+            )
+            _, s_target = _encode_messages_and_target(
+                tokenizer, rec, student_mode=student_mode, max_seq_len=max_seq_len, for_teacher=False
+            )
+            t_target = t_target[: len(s_target)]
+
+            if isinstance(model, TinyNemotronMamba2Model):
+                cache = model.make_cache()
+                logits = None
+                for i in range(0, len(t_prompt), chunk_size):
+                    ids = torch.tensor([t_prompt[i : i + chunk_size]], dtype=torch.long, device=device)
+                    logits = _forward_logits(model, ids, cache=cache)
+                assert logits is not None
+                last_prompt_logit = logits[:, -1:, :]
+                if len(t_target) > 1:
+                    parts = [last_prompt_logit]
+                    tgt_in = t_target[:-1]
+                    for i in range(0, len(tgt_in), chunk_size):
+                        ids = torch.tensor([tgt_in[i : i + chunk_size]], dtype=torch.long, device=device)
+                        parts.append(_forward_logits(model, ids, cache=cache))
+                    pred_logits = torch.cat(parts, dim=1)[0]
+                else:
+                    pred_logits = last_prompt_logit[0]
+            else:
+                full_ids = torch.tensor([t_prompt + t_target], dtype=torch.long, device=device)
+                logits = _forward_logits(model, full_ids)
+                p_len = len(t_prompt)
+                pred_logits = logits[0, p_len - 1 : p_len - 1 + len(t_target), :]
+
+            k_eff = min(int(top_k), int(pred_logits.shape[-1]))
+            top_vals, top_idx = torch.topk(pred_logits.float(), k=k_eff, dim=-1)
+            cached.append((top_idx.to(torch.int32).cpu(), top_vals.to(torch.bfloat16).cpu()))
+    return cached
+
+
+def capture_nemotron_s0_snapshot(
+    model: nn.Module,
+    tokenizer: Any,
+    *,
+    skill_text: str,
+    out_path: Path,
+    chunk_size: int = 512,
+) -> dict[str, Any]:
+    """Zero-gradient `S0_snapshot` baseline: run `SKILL.md` once and save final Mamba-2 SSM states."""
+    tracker = RunTelemetryTracker.start()
+    sites = discover_mamba2_sites(model)
+    if not sites:
+        raise ValueError("No Mamba-2 sites discovered on model")
+
+    msgs = [
+        {
+            "role": "system",
+            "content": (
+                "You are writing valid, self-contained Blood code. Follow the Blood "
+                "language skill below carefully and reply with a single ```blood code block.\n\n"
+                + skill_text.strip()
+            ),
+        }
+    ]
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        prompt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+    else:
+        prompt = render_dory_chat(msgs, enable_thinking=False, add_generation_prompt=False)
+    tokens = list(tokenizer.encode(prompt))
+    if not tokens:
+        raise ValueError("SKILL.md prompt encoded to 0 tokens")
+
+    device = next(model.parameters()).device
+    tensors: dict[str, torch.Tensor] = {}
+
+    with torch.inference_mode():
+        if isinstance(model, TinyNemotronMamba2Model):
+            cache = model.make_cache()
+            for i in range(0, len(tokens), chunk_size):
+                ids = torch.tensor([tokens[i : i + chunk_size]], dtype=torch.long, device=device)
+                _ = _forward_logits(model, ids, cache=cache)
+            for s in sites:
+                st = cache.ssm_states[s.layer_idx]
+                assert st is not None
+                tensors[s.key] = st[0].detach().cpu().float()
+        else:
+            ids = torch.tensor([tokens], dtype=torch.long, device=device)
+            out = model(input_ids=ids, use_cache=True)
+            cp = getattr(out, "cache_params", None) or getattr(out, "past_key_values", None)
+            ssm_states = getattr(cp, "ssm_states", None)
+            if ssm_states is None:
+                raise RuntimeError("HF NemotronH forward did not expose cache_params.ssm_states")
+            for s in sites:
+                st = ssm_states[s.layer_idx]
+                tensors[s.key] = st[0].detach().cpu().float()
+
+    total_params = sum(t.numel() for t in tensors.values())
+    save_safetensors_f32(
+        out_path,
+        tensors,
+        metadata={
+            "family": "nemotron_h_mamba2",
+            "adapter_kind": "s0",
+            "arm": "s0_snapshot",
+            "num_sites": str(len(sites)),
+            "skill_tokens": str(len(tokens)),
+            "skill_sha256": hashlib.sha256(skill_text.encode("utf-8")).hexdigest(),
+        },
+    )
+    telemetry = tracker.finish()
+    meta: dict[str, Any] = {
+        "family": "nemotron_h_mamba2",
+        "arm": "s0_snapshot",
+        "adapter_kind": "s0",
+        "out_path": str(out_path),
+        "num_sites": len(sites),
+        "skill_tokens": len(tokens),
+        "skill_sha256": hashlib.sha256(skill_text.encode("utf-8")).hexdigest(),
+        "s0_params": total_params,
+        "o_params": 0,
+        "lora_params": 0,
+        "total_trainable_params": 0,
+        "fp32_mib": round(total_params * 4 / (1024 * 1024), 3),
+        "telemetry": telemetry,
+    }
+    out_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta
+
+
+def train_nemotron_adapter(
+    model: nn.Module,
+    tokenizer: Any,
+    cfg: NemotronTrainConfig,
+) -> dict[str, Any]:
+    """Train one Wave 2 Nemotron 3 Nano adapter arm and write `.safetensors` + `.meta.json`."""
+    if cfg.arm not in VALID_ARMS:
+        raise ValueError(f"Unsupported arm {cfg.arm!r}; expected one of {VALID_ARMS}")
+    if cfg.arm == "s0_snapshot":
+        if cfg.skill_path is None or not cfg.skill_path.is_file():
+            raise FileNotFoundError(f"s0_snapshot requires --skill-path (got {cfg.skill_path})")
+        return capture_nemotron_s0_snapshot(
+            model,
+            tokenizer,
+            skill_text=cfg.skill_path.read_text(encoding="utf-8"),
+            out_path=cfg.out_path,
+        )
+
+    if cfg.distill_path is None or not cfg.distill_path.is_file():
+        raise FileNotFoundError(f"Training arm {cfg.arm!r} requires --distill-path (got {cfg.distill_path})")
+    if cfg.loss not in ("kl", "ce"):
+        raise ValueError(f"Unsupported loss {cfg.loss!r}; expected 'kl' or 'ce'")
+
+    tracker = RunTelemetryTracker.start()
+    device = next(model.parameters()).device
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(device)
+
+    model.requires_grad_(False)
+    model.eval()
+
+    records = _load_train_records(cfg.distill_path, max_records=cfg.max_records)
+    distill_sha256 = hashlib.sha256(cfg.distill_path.read_bytes()).hexdigest()
+
+    if cfg.loss == "kl" and not all("teacher_messages" in r for r in records):
+        raise ValueError("loss='kl' requires Blood distillation records with 'teacher_messages'; use --loss ce for OpenCode SFT JSONL")
+
+    student_examples = [
+        _encode_messages_and_target(
+            tokenizer, rec, student_mode=cfg.student_mode, max_seq_len=cfg.max_seq_len, for_teacher=False
+        )
+        for rec in records
+    ]
+
+    teacher_topk: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+    teacher_precompute_s = 0.0
+    if cfg.loss == "kl":
+        t0 = time.perf_counter()
+        teacher_topk = _precompute_nemotron_teacher_topk(
+            model,
+            tokenizer,
+            records,
+            student_mode=cfg.student_mode,
+            top_k=cfg.top_k,
+            max_seq_len=cfg.max_seq_len,
+        )
+        teacher_precompute_s = round(time.perf_counter() - t0, 3)
+
+    parts = cfg.arm.split("+")
+    want_s0 = "s0" in parts
+    want_o = "o" in parts
+    want_d = "d" in parts
+
+    sites = discover_mamba2_sites(model)
+    state_adapter: NemotronStateAdapter | None = None
+    if want_s0 or want_o:
+        state_adapter = NemotronStateAdapter(sites, use_s0=want_s0, use_o=want_o, device=device)
+
+    lora_params: dict[str, tuple[nn.Parameter, nn.Parameter, float]] | None = None
+    if want_d:
+        base = model if hasattr(model, "layers") else (getattr(model, "backbone", None) or getattr(model, "model", model))
+        targets = iter_nemotron_lora_targets(model, placement=cfg.lora_placement)
+        scale = float(cfg.lora_alpha) / float(cfg.lora_rank)
+        gen = torch.Generator(device="cpu").manual_seed(cfg.seed)
+        lora_params = {}
+        for mod_key in targets:
+            mod = _resolve_submodule(base, mod_key)
+            assert isinstance(mod, nn.Linear)
+            a_init = torch.empty((cfg.lora_rank, mod.in_features), dtype=torch.float32)
+            nn.init.kaiming_uniform_(a_init, a=math.sqrt(5), generator=gen)
+            b_init = torch.zeros((mod.out_features, cfg.lora_rank), dtype=torch.float32)
+            lora_params[mod_key] = (
+                nn.Parameter(a_init.to(device=device)),
+                nn.Parameter(b_init.to(device=device)),
+                scale,
+            )
+
+    param_groups: list[dict[str, Any]] = []
+    if state_adapter is not None:
+        param_groups.append(
+            {"params": list(state_adapter.parameters()), "lr": cfg.lr, "weight_decay": cfg.weight_decay}
+        )
+    if lora_params:
+        lora_list = [p for a, b, _ in lora_params.values() for p in (a, b)]
+        lora_lr = cfg.lora_lr if cfg.lora_lr is not None else min(cfg.lr, 2e-4)
+        param_groups.append({"params": lora_list, "lr": lora_lr, "weight_decay": cfg.weight_decay})
+
+    all_params = [p for g in param_groups for p in g["params"]]
+    optimizer = torch.optim.AdamW(param_groups)
+    steps_per_epoch = max(1, math.ceil(len(records) / max(1, cfg.grad_accum)))
+    total_steps = max(1, cfg.epochs * steps_per_epoch)
+    warmup_steps = int(total_steps * cfg.warmup_ratio)
+
+    def _lr_mult(step_idx: int) -> float:
+        if warmup_steps > 0 and step_idx < warmup_steps:
+            return float(step_idx + 1) / float(warmup_steps)
+        denom = max(1, total_steps - warmup_steps)
+        progress = min(1.0, float(step_idx - warmup_steps) / float(denom))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_mult)
+
+    epoch_metrics: list[dict[str, Any]] = []
+    global_step = 0
+    with (_attach_lora_hooks(model, lora_params) if lora_params else ExitStack()):
+        for epoch in range(cfg.epochs):
+            ep_t0 = time.perf_counter()
+            perm = torch.randperm(len(records), generator=torch.Generator().manual_seed(cfg.seed + epoch)).tolist()
+            optimizer.zero_grad(set_to_none=True)
+            ep_loss_sum = 0.0
+            ep_kl_sum = 0.0
+            ep_ce_sum = 0.0
+            ep_tokens = 0
+            accum_count = 0
+
+            for idx_in_epoch, rec_idx in enumerate(perm):
+                s_prompt, s_target = student_examples[rec_idx]
+                full_ids = torch.tensor([s_prompt + s_target], dtype=torch.long, device=device)
+                tgt_tensor = torch.tensor(s_target, dtype=torch.long, device=device)
+                p_len = len(s_prompt)
+                t_len = len(s_target)
+
+                logits = _forward_logits(
+                    model,
+                    full_ids,
+                    s0=state_adapter.s0_dict if state_adapter is not None else None,
+                    s_offset=state_adapter.o_dict if state_adapter is not None else None,
+                )
+                pred_logits = logits[0, p_len - 1 : p_len - 1 + t_len, :].float()
+
+                if cfg.loss == "kl":
+                    assert teacher_topk is not None
+                    top_idx_cpu, top_vals_cpu = teacher_topk[rec_idx]
+                    top_idx = top_idx_cpu.to(device=device, dtype=torch.long)
+                    top_vals = top_vals_cpu.to(device=device, dtype=torch.float32)
+                    s_top = pred_logits.gather(-1, top_idx)
+                    t_prob = F.softmax(top_vals / cfg.kl_temp, dim=-1)
+                    s_logp = F.log_softmax(s_top / cfg.kl_temp, dim=-1)
+                    kl_loss = F.kl_div(s_logp, t_prob, reduction="batchmean") * (cfg.kl_temp**2)
+                    ce_loss = F.cross_entropy(pred_logits, tgt_tensor)
+                    loss = kl_loss + (cfg.ce_weight * ce_loss if cfg.ce_weight > 0.0 else 0.0)
+                    ep_kl_sum += float(kl_loss.detach().item())
+                    ep_ce_sum += float(ce_loss.detach().item())
+                else:
+                    ce_loss = F.cross_entropy(pred_logits, tgt_tensor)
+                    loss = ce_loss
+                    ep_ce_sum += float(ce_loss.detach().item())
+
+                is_last = idx_in_epoch == len(perm) - 1
+                denom = cfg.grad_accum if (not is_last or (idx_in_epoch + 1) % cfg.grad_accum == 0) else (
+                    (idx_in_epoch + 1) % cfg.grad_accum
+                )
+                (loss / float(max(1, denom))).backward()
+                ep_loss_sum += float(loss.detach().item())
+                ep_tokens += t_len
+                accum_count += 1
+
+                if accum_count >= cfg.grad_accum or is_last:
+                    if cfg.max_grad_norm > 0.0:
+                        torch.nn.utils.clip_grad_norm_(all_params, cfg.max_grad_norm)
+                    optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    accum_count = 0
+                    global_step += 1
+
+            n_rec = len(records)
+            ep_row: dict[str, Any] = {
+                "epoch": epoch + 1,
+                "mean_loss": round(ep_loss_sum / n_rec, 5),
+                "mean_ce": round(ep_ce_sum / n_rec, 5),
+                "target_tokens": ep_tokens,
+                "wall_s": round(time.perf_counter() - ep_t0, 3),
+            }
+            if cfg.loss == "kl":
+                ep_row["mean_kl"] = round(ep_kl_sum / n_rec, 5)
+            epoch_metrics.append(ep_row)
+
+    # Serialize checkpoint.
+    num_components = int(want_s0) + int(want_o) + int(want_d)
+    tensors_out: dict[str, torch.Tensor] = {}
+    if num_components == 1 and want_s0:
+        adapter_kind = "s0"
+        assert state_adapter is not None and state_adapter.s0_dict is not None
+        tensors_out.update(state_adapter.s0_dict)
+    elif num_components == 1 and want_o:
+        adapter_kind = "s_offset"
+        assert state_adapter is not None and state_adapter.o_dict is not None
+        tensors_out.update(state_adapter.o_dict)
+    elif num_components == 1 and want_d:
+        adapter_kind = "lora"
+        assert lora_params is not None
+        for mod_key, (a, b, _) in lora_params.items():
+            tensors_out[f"lora.{mod_key}.lora_A"] = a
+            tensors_out[f"lora.{mod_key}.lora_B"] = b
+    else:
+        adapter_kind = "bundle"
+        if state_adapter is not None and state_adapter.s0_dict:
+            for k, v in state_adapter.s0_dict.items():
+                tensors_out[f"s0.{k}"] = v
+        if state_adapter is not None and state_adapter.o_dict:
+            for k, v in state_adapter.o_dict.items():
+                tensors_out[f"s_offset.{k}"] = v
+        if lora_params:
+            for mod_key, (a, b, _) in lora_params.items():
+                tensors_out[f"lora.{mod_key}.lora_A"] = a
+                tensors_out[f"lora.{mod_key}.lora_B"] = b
+
+    st_meta = {
+        "family": "nemotron_h_mamba2",
+        "adapter_kind": adapter_kind,
+        "arm": cfg.arm,
+        "num_sites": str(len(sites)),
+        "loss": cfg.loss,
+        "seed": str(cfg.seed),
+        "distill_sha256": distill_sha256,
+    }
+    if want_d:
+        st_meta.update(
+            {
+                "lora_rank": str(cfg.lora_rank),
+                "lora_alpha": str(cfg.lora_alpha),
+                "lora_placement": cfg.lora_placement,
+            }
+        )
+    save_safetensors_f32(cfg.out_path, tensors_out, metadata=st_meta)
+
+    s0_n = sum(p.numel() for p in state_adapter.s0.values()) if (state_adapter and want_s0) else 0
+    o_n = sum(p.numel() for p in state_adapter.s_offset.values()) if (state_adapter and want_o) else 0
+    d_n = sum(a.numel() + b.numel() for a, b, _ in lora_params.values()) if lora_params else 0
+    total_n = s0_n + o_n + d_n
+
+    cuda_mem: dict[str, Any] = {}
+    if device.type == "cuda" and torch.cuda.is_available():
+        mib = 1024.0 * 1024.0
+        cuda_mem = {
+            "device": torch.cuda.get_device_name(device),
+            "peak_allocated_mib": round(torch.cuda.max_memory_allocated(device) / mib, 2),
+            "peak_reserved_mib": round(torch.cuda.max_memory_reserved(device) / mib, 2),
+        }
+
+    telemetry = tracker.finish()
+    meta: dict[str, Any] = {
+        "family": "nemotron_h_mamba2",
+        "arm": cfg.arm,
+        "adapter_kind": adapter_kind,
+        "out_path": str(cfg.out_path),
+        "distill_path": str(cfg.distill_path),
+        "distill_sha256": distill_sha256,
+        "num_sites": len(sites),
+        "num_records": len(records),
+        "loss": cfg.loss,
+        "student_mode": cfg.student_mode,
+        "epochs": cfg.epochs,
+        "steps": global_step,
+        "lr": cfg.lr,
+        "lora_lr": (cfg.lora_lr if cfg.lora_lr is not None else min(cfg.lr, 2e-4)) if want_d else None,
+        "seed": cfg.seed,
+        "lora_rank": cfg.lora_rank if want_d else None,
+        "lora_alpha": cfg.lora_alpha if want_d else None,
+        "lora_placement": cfg.lora_placement if want_d else None,
+        "s0_params": s0_n,
+        "o_params": o_n,
+        "lora_params": d_n,
+        "total_trainable_params": total_n,
+        "fp32_mib": round(total_n * 4 / (1024 * 1024), 3),
+        "teacher_precompute_s": teacher_precompute_s,
+        "cuda_memory": cuda_mem,
+        "epochs_log": epoch_metrics,
+        "telemetry": telemetry,
+    }
+    cfg.out_path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta
+
+
+def load_and_train_nemotron(
+    model_dir: str | Path,
+    cfg: NemotronTrainConfig,
+    *,
+    device: str | None = None,
+) -> dict[str, Any]:
+    """Load HF `NemotronHForCausalLM` + tokenizer from `model_dir` and run `train_nemotron_adapter`."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-untyped]
+
+    resolved = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(resolved)
+    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+
+    tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        str(model_dir),
+        torch_dtype=dtype,
+        trust_remote_code=True,
+    ).to(dev)
+    return train_nemotron_adapter(model, tokenizer, cfg)

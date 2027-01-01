@@ -248,6 +248,43 @@ def main(argv: list[str] | None = None) -> int:
     p_osft.add_argument("--max-chars", type=int, default=24000)
     p_osft.add_argument("--salt", default="blood-bench-opencode-v1")
 
+    p_ntr = sub.add_parser(
+        "train-nemotron",
+        help="Train or snapshot a Wave 2 Nemotron 3 Nano Mamba-2/LoRA adapter (s0_snapshot, s0, o, s0+o, d, o+d, s0+o+d)",
+    )
+    p_ntr.add_argument(
+        "--model-dir",
+        default="nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+        help="Local Nemotron-H checkpoint folder or HF repo ID",
+    )
+    p_ntr.add_argument(
+        "--arm",
+        required=True,
+        choices=["s0_snapshot", "s0", "o", "s0+o", "d", "o+d", "s0+o+d"],
+    )
+    p_ntr.add_argument("--out", type=Path, required=True)
+    p_ntr.add_argument("--distill-path", type=Path, default=Path("runs/blood_v0_0_28_distill.jsonl"))
+    p_ntr.add_argument("--skill-path", type=Path, default=_default_skill_path())
+    p_ntr.add_argument("--loss", choices=["kl", "ce"], default="kl")
+    p_ntr.add_argument("--student-mode", choices=["tiny_anchor", "no_anchor"], default="tiny_anchor")
+    p_ntr.add_argument("--epochs", type=int, default=4)
+    p_ntr.add_argument("--lr", type=float, default=2e-3)
+    p_ntr.add_argument("--lora-lr", type=float, default=None)
+    p_ntr.add_argument("--weight-decay", type=float, default=0.0)
+    p_ntr.add_argument("--grad-accum", type=int, default=4)
+    p_ntr.add_argument("--max-grad-norm", type=float, default=1.0)
+    p_ntr.add_argument("--warmup-ratio", type=float, default=0.1)
+    p_ntr.add_argument("--top-k", type=int, default=64)
+    p_ntr.add_argument("--kl-temp", type=float, default=1.0)
+    p_ntr.add_argument("--ce-weight", type=float, default=0.1)
+    p_ntr.add_argument("--max-seq-len", type=int, default=2048)
+    p_ntr.add_argument("--seed", type=int, default=421)
+    p_ntr.add_argument("--lora-rank", type=int, default=8)
+    p_ntr.add_argument("--lora-alpha", type=float, default=16.0)
+    p_ntr.add_argument("--lora-placement", choices=["disjoint", "all"], default="disjoint")
+    p_ntr.add_argument("--max-records", type=int, default=0)
+    p_ntr.add_argument("--device", default=None)
+
     args = parser.parse_args(argv)
 
     if args.command == "preflight":
@@ -878,6 +915,40 @@ def main(argv: list[str] | None = None) -> int:
             f"Exported {res.slice_name}: train={res.train_count} ({res.train_path}, sha256={res.train_sha256[:12]}), "
             f"holdout={res.holdout_count} ({res.holdout_path}, sha256={res.holdout_sha256[:12]}), "
             f"skipped_blood={res.skipped_blood_contamination}, skipped_filter={res.skipped_filter}"
+        )
+        return 0
+
+    if args.command == "train-nemotron":
+        from .nemotron_train import NemotronTrainConfig, load_and_train_nemotron
+
+        ncfg = NemotronTrainConfig(
+            arm=args.arm,
+            out_path=args.out,
+            distill_path=args.distill_path,
+            skill_path=args.skill_path,
+            loss=args.loss,
+            student_mode=args.student_mode,
+            epochs=args.epochs,
+            lr=args.lr,
+            lora_lr=args.lora_lr,
+            weight_decay=args.weight_decay,
+            grad_accum=args.grad_accum,
+            max_grad_norm=args.max_grad_norm,
+            warmup_ratio=args.warmup_ratio,
+            top_k=args.top_k,
+            kl_temp=args.kl_temp,
+            ce_weight=args.ce_weight,
+            max_seq_len=args.max_seq_len,
+            seed=args.seed,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            lora_placement=args.lora_placement,
+            max_records=args.max_records,
+        )
+        meta = load_and_train_nemotron(args.model_dir, ncfg, device=args.device)
+        print(
+            f"Saved {meta['arm']} ({meta['adapter_kind']}) to {meta['out_path']} "
+            f"[trainable={meta['total_trainable_params']:,} FP32 params / {meta['fp32_mib']} MiB]"
         )
         return 0
 
