@@ -432,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
             ("confirm-guard-slot-cap", "if x <= 31 { x } else { 31 }", "both_pass"),
             ("confirm-guard-slot-cap", "if x <= 32 { x } else { 31 }", "compiler_caught_bug"),
             ("confirm-guard-slot-cap", "if x < 31 { x } else { 30 }", "compiler_missed_bug"),
-            ("confirm-guard-slot-cap", "std.num.min(x, 31)", "compiler_rejected_valid"),
+            ("confirm-guard-slot-cap", "std.num.min(x, 31)", "refined_rejected_unrefined_tests_passed"),
             ("confirm-guard-slot-cap", "Slot(x)", "runtime_trap_both"),
             (
                 "confirm-guard-temp-band",
@@ -638,8 +638,13 @@ def main(argv: list[str] | None = None) -> int:
                 stage = g.failure_stage or "unknown"
                 failure_stages[stage] = failure_stages.get(stage, 0) + 1
 
-        def _criteria_counts(grades: list) -> dict[str, int]:
+        def _criteria_counts(grades: list) -> dict[str, object]:
             return {
+                "outcomes": {
+                    name: {status: sum(g.criteria[name] == status for g in grades)
+                           for status in ("pass", "fail", "unrun", "inapplicable", "unmeasured")}
+                    for name in grades[0].criteria
+                } if grades else {},
                 "static_refinement_ok": sum(1 for g in grades if g.static_refinement_ok),
                 "dynamic_safety_ok": sum(1 for g in grades if g.dynamic_safety_ok),
                 "functional_correctness_ok": sum(1 for g in grades if g.functional_correctness_ok),
@@ -692,21 +697,13 @@ def main(argv: list[str] | None = None) -> int:
             "model": args.model,
             "mode": mode.value,
             "harness": harness.value,
-            "split": args.split,
-            "family": args.family,
+            "split": tasks[0].split.value if tasks else args.split,
+            "family": None if args.preset else args.family,
             "preset": args.preset,
             "temperature": args.temperature,
-            "effective_temperature": (
-                first_attempt.effective_temperature
-                if first_attempt and first_attempt.effective_temperature is not None
-                else args.temperature
-            ),
+            "effective_temperature": first_attempt.effective_temperature if first_attempt else None,
             "max_tokens": args.max_tokens,
-            "effective_max_tokens": (
-                first_attempt.effective_max_tokens
-                if first_attempt and first_attempt.effective_max_tokens is not None
-                else args.max_tokens
-            ),
+            "effective_max_tokens": first_attempt.effective_max_tokens if first_attempt else None,
             "seed": args.seed,
             "blood_version": blood_version,
             "skill_sha256": (
@@ -718,9 +715,9 @@ def main(argv: list[str] | None = None) -> int:
             "interface_ok_count": sum(1 for g in final_grades if g.interface_ok),
             "test_ok_count": sum(1 for g in final_grades if g.test_ok),
             "negative_rejects_ok_count": sum(1 for g in final_grades if g.negative_rejects_ok),
-            "criteria_at_1": _criteria_counts(first_grades),
+            "criteria_at_1": _criteria_counts(first_grades) if harness is HarnessMode.DIRECT else None,
             "criteria_final": _criteria_counts(final_grades),
-            "shadow_regimes_at_1": _shadow_counts(first_atts),
+            "shadow_regimes_at_1": _shadow_counts(first_atts) if harness is HarnessMode.DIRECT else None,
             "shadow_regimes_final": _shadow_counts(final_atts),
             "failure_stages": failure_stages,
             "finish_reasons": finish_reasons,
@@ -864,6 +861,8 @@ def main(argv: list[str] | None = None) -> int:
         summary: dict[str, object] = {
             "model": args.model,
             "suite": "control",
+            "effective_max_tokens": runs[0].attempts[0].effective_max_tokens if runs else None,
+            "effective_temperature": runs[0].attempts[0].effective_temperature if runs else None,
             "language": args.lang or "all",
             "harness": HarnessMode.OPENCODE.value,
             "max_turns": args.max_turns,

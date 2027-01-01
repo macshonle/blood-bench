@@ -10,6 +10,7 @@ rejections, and `failure_stage="policy"` for forbidden patterns).
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import unittest
@@ -23,12 +24,16 @@ from blood_bench.catalog import (
 )
 from blood_bench.runner import (
     DirectCompletion,
+    _consumer_source,
     _strip_line_comments,
+    _test_outcome,
+    _unrefine,
+    check_pinned_blood_version,
     evaluate_task,
     grade_shadow_pair,
     grade_solution,
 )
-from blood_bench.schema import ContextMode, GradeResult, Split
+from blood_bench.schema import CommandOutcome, ContextMode, GradeResult, Split
 
 
 def get_task(task_id: str):
@@ -39,6 +44,33 @@ def get_task(task_id: str):
 
 
 class GraderSoundnessUnitTests(unittest.TestCase):
+    def test_build_identity_is_exact(self) -> None:
+        version = CommandOutcome(("blood", "--version"), 0, "blood 0.0.28 (#43475fb3, store vintage #x)", "", 0)
+        self.assertTrue(check_pinned_blood_version(version))
+        for wrong in ("blood 0.0.280 (#43475fb3)", "blood 0.0.28 (#43475fb0)", "blood 0.0.28"):
+            self.assertFalse(check_pinned_blood_version(replace(version, stdout=wrong)))
+
+    def test_consumer_calls_every_public_function(self) -> None:
+        for task in get_tasks():
+            if task.split == Split.TRAIN:
+                continue
+            consumer = _consumer_source(task.required_signatures)
+            self.assertIn("namespace bench_consumer", consumer)
+            functions = re.findall(r"pub fn (\w+)\(", task.signature_hint)
+            self.assertTrue(functions)
+            for function in functions:
+                self.assertIn(f"bench_task.{function}(", consumer)
+
+    def test_test_outcomes_distinguish_harness_timeout_trap_and_assertion(self) -> None:
+        failed = CommandOutcome(("blood", "test"), 1, "", "", 2)
+        self.assertEqual(_test_outcome(failed)[:2], (None, "harness"))
+        self.assertEqual(_test_outcome(replace(failed, timed_out=True))[:2], (None, "timeout"))
+        for detail, kind in (("blood failure: assert failed in a trap test", "assertion"),
+                             ("blood trap: bad shift", "trap")):
+            obs = {"stop": "Failed", "detail": detail}
+            raw = json.dumps({"executed": 1, "choices": [{"observation": obs}]})
+            self.assertEqual(_test_outcome(replace(failed, stdout=raw))[:2], (False, kind))
+
     def test_tiny_anchor_opencode_has_no_single_fenced_block_instruction(self) -> None:
         self.assertNotIn("Output one ```blood block only", TINY_ANCHOR_OPENCODE)
 
@@ -134,6 +166,75 @@ class GraderSoundnessUnitTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("blood"), "blood compiler not on PATH")
 class GraderRejectsMutatedReferenceSolutionsTests(unittest.TestCase):
     """Mutate passing reference solutions and assert failure at the EXACT intended stage."""
+
+    def test_private_eval_functions_are_rejected(self) -> None:
+        for task in get_tasks(split=Split.EVAL):
+            if task.family.value != "algo_pseudocode" and task.id not in ("eval-sorted-insert", "eval-bst-invariant"):
+                continue
+            with self.subTest(task=task.id):
+                private = task.reference_solution.replace("pub fn ", "priv fn ")
+                res = grade_solution(task, private)
+                self.assertFalse(res.passed)
+                self.assertEqual(res.criteria["interface"], "fail", res.diagnostic)
+                self.assertIsNone(res.dynamic_safety_ok)
+                self.assertEqual(res.criteria["functional_correctness"], "unrun")
+
+    def test_missing_contract_and_unrun_probes(self) -> None:
+        task = get_task("eval-sorted-insert")
+        res = grade_solution(replace(task, required_signatures=()), task.reference_solution)
+        self.assertTrue(res.passed, res.diagnostic)
+        self.assertIsNone(res.interface_ok)
+        self.assertEqual(res.criteria["interface"], "unmeasured")
+        self.assertEqual(res.criteria["static_refinement"], "inapplicable")
+        res = grade_solution(get_task("confirm-guard-slot-cap"), "not valid Blood")
+        self.assertFalse(res.passed)
+        self.assertEqual(set(res.criteria.values()), {"unrun"})
+
+    def test_hidden_behavior_probes_reject_counterexamples(self) -> None:
+        for task_id, old, new in (
+            ("eval-algo-kahn-topo", "order.push(u)", "order.push(order.len())"),
+            ("confirm-author-stride-step", "((total - 1) / step) + 1", "(total + step - 1) / step"),
+            ("confirm-fsm-kiln", "!(from == .Cold && to == .Firing)",
+             "!(from == .Cold && to == .Firing) && !(from == .Firing && to == .Warming)"),
+        ):
+            with self.subTest(task=task_id):
+                task = get_task(task_id)
+                self.assertIn(old, task.reference_solution)
+                grade = grade_solution(task, task.reference_solution.replace(old, new))
+                self.assertFalse(grade.passed)
+                self.assertEqual(grade.failure_stage, "test", grade.diagnostic)
+                self.assertFalse(grade.functional_correctness_ok)
+                self.assertIn(grade.test_failure_kind, ("trap", "assertion"))
+                if task.negative_compile_cases:
+                    self.assertTrue(grade.static_refinement_ok)
+                ref = grade_solution(task, task.reference_solution)
+                self.assertTrue(ref.passed, ref.diagnostic)
+
+    def test_shadow_uses_submitted_bindings_and_preserves_non_target_text(self) -> None:
+        task = get_task("confirm-guard-slot-cap")
+        code = ("namespace bench_task\n"
+                "// pub fn cap_slot(x: u64) -> Slot {\n"
+                "pub type Slot = u64 where self <= 31\n"
+                "priv fn limit() -> Slot { 31 }\n"
+                "pub fn cap_slot(n: u64) -> Slot { if n <= 31 { n } else { limit() } }\n")
+        self.assertEqual(_unrefine(code, task.shadow_type_site),
+                         code.replace("n: u64) -> Slot", "n: u64) -> u64"))
+        run = evaluate_task(task, mode=ContextMode.NO_ANCHOR, model="mock",
+                            complete_fn=lambda messages: code, max_repairs=0)
+        self.assertTrue(run.passed, run.attempts[0].grade.diagnostic)
+        self.assertEqual(run.attempts[0].shadow.regime, "both_pass")
+        # A type site already stripped from the submitted program cannot be paired.
+        unpaired = grade_shadow_pair(task, code=code.replace("n: u64) -> Slot", "n: u64) -> u64"))
+        self.assertEqual(unpaired.regime, "unpaired_submission")
+
+    def test_division_requires_the_helper_result_even_with_a_dead_call(self) -> None:
+        task = get_task("eval-shadow-div-guard")
+        for bypass in (".Some(n / d)", "let _ = divide(n, d)\n        .Some(n / d)"):
+            code = task.reference_solution.replace(".Some(divide(n, d))", bypass)
+            res = grade_solution(task, code)
+            self.assertFalse(res.passed)
+            self.assertEqual(res.failure_stage, "helper", res.diagnostic)
+            self.assertEqual(grade_shadow_pair(task, code=code).regime, "helper_not_exercised")
 
     def test_airlock_behavioral_cheats_compile_then_fail_tests(self) -> None:
         task = get_task("eval-verify-airlock")
@@ -274,12 +375,19 @@ class GraderRejectsMutatedReferenceSolutionsTests(unittest.TestCase):
             ("    if x <= 31 { x } else { 31 }", "both_pass"),
             ("    if x <= 32 { x } else { 31 }", "compiler_caught_bug"),
             ("    if x < 31 { x } else { 30 }", "compiler_missed_bug"),
-            ("    std.num.min(x, 31)", "compiler_rejected_valid"),
+            ("    std.num.min(x, 31)", "refined_rejected_unrefined_tests_passed"),
+            ("    if x == 2 { 32 } else { std.num.min(x, 31) }", "compiler_caught_bug"),
             ("    Slot(x)", "runtime_trap_both"),
         ]
         for body, expected in cases:
             res = grade_shadow_pair(task, body)
             self.assertEqual(res.regime, expected, f"body={body!r} got {res}")
+            if expected == "compiler_missed_bug":
+                self.assertTrue(res.refined.static_refinement_ok)
+                self.assertTrue(res.refined.dynamic_safety_ok)
+                self.assertFalse(res.refined.functional_correctness_ok)
+            if expected == "runtime_trap_both":
+                self.assertFalse(res.refined.dynamic_safety_ok)
 
 
 if __name__ == "__main__":

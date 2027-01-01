@@ -127,3 +127,38 @@ class ControlTasksTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_wrong_submissions_fail_and_actual_diff_is_retained():
+    """Three mutants from the grader audit must fail independent behavioral checks."""
+    tasks = {t.id: t for t in get_control_tasks()}
+    for task_id, filename, original, mutated in (
+        ("ctrl-py-lru-cache", "cache.py", "if key not in self._store and len(self._store)", "if len(self._store)"),
+        ("ctrl-py-semver-range", "matcher.py", "return lo <= v < hi", "return v < hi"),
+        ("ctrl-rs-rle-codec", "src/lib.rs", "if b == cur && count < 255", "if count < 255"),
+    ):
+        task = tasks[task_id]
+        patch = dict(task.reference_files)
+        assert original in patch[filename]
+        patch[filename] = patch[filename].replace(original, mutated, 1)
+        turn = ModelTurn("", [
+            {"function": {"name": "write", "arguments": {"path": path, "content": content}}}
+            for path, content in patch.items()
+        ])
+        result = evaluate_control_task(task, model="fixture", max_turns=1,
+                                       turn_fn=lambda *_: turn)
+        assert not result.passed
+        assert f"+++ b/{filename}" in result.attempts[0].extracted_code
+        assert mutated in result.attempts[0].extracted_code or mutated in dict(task.files)[filename]
+
+
+def test_only_declared_files_reach_control_grading():
+    task = get_control_tasks("python")[0]
+    patch = dict(task.reference_files) | {"unittest.py": "raise RuntimeError('poisoned runner')"}
+    turn = ModelTurn("", [
+        {"function": {"name": "write", "arguments": {"path": path, "content": content}}}
+        for path, content in patch.items()
+    ])
+    result = evaluate_control_task(task, model="fixture", turn_fn=lambda *_: turn, max_turns=1)
+    assert result.passed
+    assert "unittest.py" not in result.attempts[0].extracted_code

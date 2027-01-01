@@ -1,7 +1,4 @@
-"""Fresh, untouched 8-task confirmation split (`Split.CONFIRM`) for blood-bench.
-
-Frozen prior to any adapter training or model selection so that evaluation on
-`Split.CONFIRM` has zero prompt/repair leakage from `Split.EVAL` debugging.
+"""Development-observed 8-task confirmation split (`Split.CONFIRM`) for blood-bench.
 Covers:
   - 2 refinement-authoring tasks (model must author the `where` predicate from English)
   - 2 static-proof return-refinement tasks (forbidding runtime `T(x)` / `.check`,
@@ -97,6 +94,11 @@ CONFIRM_TASKS: tuple[Task, ...] = (
             "    assert sample_count(129, 64) == 3\n"
             "}\n"
         ),
+        hidden_test_harness=(
+            'test "stride at the unsigned limit" {\n'
+            "    assert sample_count(std.u64.MAX, 2) == 9223372036854775808\n"
+            "}\n"
+        ),
         reference_solution=(
             "namespace bench_task\n\n"
             "pub type Stride = u64 where self >= 1 && self <= 64\n\n"
@@ -176,6 +178,8 @@ CONFIRM_TASKS: tuple[Task, ...] = (
             "}\n"
         ),
         shadow_fn_name="cap_slot",
+        shadow_type_site=("cap_slot", None, "Slot", "u64"),
+        hidden_test_harness='test "slot interior" { assert cap_slot(2) == 2 }\n',
         tags=("confirm", "static-proof", "shadow-pair", "where"),
     ),
     # 4. Static-proof signed interval clamp (+ paired refined/unrefined shadow scaffold)
@@ -246,6 +250,7 @@ CONFIRM_TASKS: tuple[Task, ...] = (
             "}\n"
         ),
         shadow_fn_name="clamp_band",
+        shadow_type_site=("clamp_band", None, "Band", "i64"),
         tags=("confirm", "static-proof", "shadow-pair", "where"),
     ),
     # 5. Recoverable runtime validation via .check and Option
@@ -518,6 +523,16 @@ CONFIRM_TASKS: tuple[Task, ...] = (
             "pub enum KilnCmd",
             "pub fn step_kiln(cur: Kiln, cmd: KilnCmd) -> Kiln",
             "pub fn is_safe_kiln_step(from: Kiln, to: Kiln) -> bool",
+        ),
+        hidden_test_harness=(
+            'test "independent safety predicate on nine state pairs" {\n'
+            "    let states: Vec<Kiln> = [.Cold, .Warming, .Firing]\n"
+            "    for src in states {\n"
+            "        for dst in states {\n"
+            "            assert is_safe_kiln_step(src, dst) == !(src == .Cold && dst == .Firing)\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
         ),
         tags=("confirm", "fsm", "exhaustive"),
     ),

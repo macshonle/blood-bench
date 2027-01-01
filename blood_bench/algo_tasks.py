@@ -94,6 +94,10 @@ ALGO_EVAL_TASKS: tuple[Task, ...] = (
             "    out\n"
             "}\n"
         ),
+        required_signatures=(
+            "pub fn kmp_prefix(pat: [u8]) -> Vec<u64>",
+            "pub fn kmp_find_all(text: [u8], pat: [u8]) -> Vec<u64>",
+        ),
         tags=("eval", "pseudocode", "string"),
     ),
     Task(
@@ -172,10 +176,25 @@ ALGO_EVAL_TASKS: tuple[Task, ...] = (
         negative_compile_cases=(
             'test "reject bit zero index" { let ft = bit_new(4); bit_add(mut ft, 0, 1) }',
         ),
+        required_signatures=(
+            "pub type PosIdx",
+            "pub struct Fenwick",
+            "pub fn bit_new(n: u64) -> Fenwick",
+            "pub fn bit_add(mut ft: Fenwick, idx: PosIdx, delta: i64)",
+            "pub fn bit_prefix(ft: Fenwick, idx: u64) -> i64",
+            "pub fn bit_range(ft: Fenwick, lo: PosIdx, hi: PosIdx) -> i64",
+        ),
         tags=("eval", "pseudocode", "fenwick", "where"),
     ),
     Task(
         id="eval-algo-dsu",
+        required_signatures=(
+            "pub struct DSU",
+            "pub fn dsu_new(n: u64) -> DSU",
+            "pub fn dsu_find(mut d: DSU, x: u64) -> u64",
+            "pub fn dsu_union(mut d: DSU, a: u64, b: u64) -> bool",
+            "pub fn dsu_connected(mut d: DSU, a: u64, b: u64) -> bool",
+        ),
         split=Split.EVAL,
         family=TaskFamily.ALGO_PSEUDOCODE,
         title="Disjoint-Set Union with path halving and union by rank",
@@ -337,6 +356,17 @@ ALGO_EVAL_TASKS: tuple[Task, ...] = (
             "    .Some(order)\n"
             "}\n"
         ),
+        required_signatures=(
+            "pub struct DagEdge",
+            "pub fn kahn_topo(n: u64, edges: [DagEdge]) -> Option<Vec<u64>>",
+        ),
+        hidden_test_harness=(
+            'test "dependency reverses vertex order" {\n'
+            "    let edges: Vec<DagEdge> = [DagEdge { src: 1, dst: 0 }]\n"
+            "    let want: Vec<u64> = [1, 0]\n"
+            "    assert kahn_topo(2, edges) == .Some(want)\n"
+            "}\n"
+        ),
         tags=("eval", "pseudocode", "graph"),
     ),
     Task(
@@ -457,6 +487,11 @@ ALGO_EVAL_TASKS: tuple[Task, ...] = (
             "    out\n"
             "}\n"
         ),
+        required_signatures=(
+            "pub struct BwtBlock",
+            "pub fn bwt_encode(data: [u8]) -> BwtBlock",
+            "pub fn bwt_decode(block: BwtBlock) -> Vec<u8>",
+        ),
         tags=("eval", "pseudocode", "compression", "bwt"),
     ),
     Task(
@@ -569,6 +604,13 @@ ALGO_EVAL_TASKS: tuple[Task, ...] = (
         ),
         negative_compile_cases=(
             'test "reject zero rans freq" { let _ = RansSym { freq: 0, cum: 0 } }',
+        ),
+        required_signatures=(
+            "pub type PosFreq",
+            "pub struct RansStream",
+            "pub struct RansSym",
+            "pub fn rans_encode(syms: [u8], table: [RansSym], scale_bits: u64) -> RansStream",
+            "pub fn rans_decode(stream: RansStream, count: u64, table: [RansSym], scale_bits: u64) -> Vec<u8>",
         ),
         tags=("eval", "pseudocode", "compression", "ans", "where"),
     ),

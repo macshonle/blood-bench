@@ -353,6 +353,11 @@ EVAL_TASKS: tuple[Task, ...] = (
         forbidden_patterns=(
             (r"\.\s*sort\s*\(", "Forbidden call to `.sort()`"),
         ),
+        required_signatures=(
+            "pub fn is_sorted(xs: [i64]) -> bool",
+            "pub fn insert_sorted(x: i64, xs: [i64]) -> Vec<i64>",
+            "pub fn insertion_sort(xs: [i64]) -> Vec<i64>",
+        ),
         tags=("liquid-haskell", "sorted-list", "invariant"),
     ),
     Task(
@@ -453,6 +458,13 @@ EVAL_TASKS: tuple[Task, ...] = (
             "pub fn bst_is_valid(tree: BST) -> bool {\n"
             "    valid_bounds(tree, .None, .None)\n"
             "}\n"
+        ),
+        required_signatures=(
+            "pub enum BST",
+            "pub fn bst_empty() -> BST",
+            "pub fn bst_insert(move tree: BST, key: i64) -> BST",
+            "pub fn bst_contains(tree: BST, key: i64) -> bool",
+            "pub fn bst_is_valid(tree: BST) -> bool",
         ),
         tags=("liquid-haskell", "bst", "invariant"),
     ),
@@ -673,6 +685,14 @@ EVAL_TASKS: tuple[Task, ...] = (
             "}\n"
         ),
         shadow_fn_name="safe_divide",
+        shadow_type_site=("divide", 1, "Positive", "u64"),
+        helper_probe=(
+            'test "safe_divide uses the quotient returned by divide" {\n'
+            "    assert safe_divide(13, 3) == .Some(739391)\n"
+            "    assert safe_divide(0, 7) == .Some(739391)\n"
+            "}\n"
+        ),
+        helper_probe_body="739391",
         tags=("eval", "static-proof", "precondition-propagation", "shadow-pair", "where"),
     ),
 )

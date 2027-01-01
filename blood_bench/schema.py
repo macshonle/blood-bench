@@ -53,6 +53,11 @@ class Task:
     shadow_scaffold_unrefined: str = ""
     shadow_fn_name: str = ""
     tags: tuple[str, ...] = ()
+    hidden_test_harness: str = ""
+    # Function, zero-based parameter (None for return), refined and raw types.
+    shadow_type_site: tuple[str, int | None, str, str] | None = None
+    helper_probe: str = ""
+    helper_probe_body: str = ""
 
 
 @dataclass(frozen=True)
@@ -73,36 +78,56 @@ class CommandOutcome:
 class GradeResult:
     task_id: str
     check_ok: bool
-    test_ok: bool
-    negative_rejects_ok: bool
+    test_ok: bool | None
+    negative_rejects_ok: bool | None
     diagnostic: str
     wall_ms: int
-    interface_ok: bool = True
+    interface_ok: bool | None = None
     failure_stage: str = ""
+    test_failure_kind: str = ""
+    criteria: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # Keep the statuses in asdict()/JSONL, including observations skipped
+        # after a check error. No inference from words in user diagnostics.
+        def status(value: bool | None, absent: str = "unrun") -> str:
+            return absent if value is None else ("pass" if value else "fail")
+
+        dynamic = self.test_ok
+        if self.test_failure_kind == "assertion":
+            dynamic = True
+        elif self.test_failure_kind in ("timeout", "harness"):
+            dynamic = None
+        defaults = {
+            "interface": status(self.interface_ok, "unmeasured"),
+            "static_refinement": status(self.negative_rejects_ok, "inapplicable"),
+            "dynamic_safety": status(dynamic),
+            "functional_correctness": status(self.test_ok),
+        }
+        object.__setattr__(self, "criteria", defaults | self.criteria)
 
     @property
     def passed(self) -> bool:
-        return self.check_ok and self.interface_ok and self.test_ok and self.negative_rejects_ok
+        return (
+            self.check_ok and self.test_ok is True
+            and self.failure_stage in ("", "passed")
+            and all(outcome not in ("fail", "unrun") for outcome in self.criteria.values())
+        )
+
+    def _ok(self, key: str) -> bool | None:
+        return {"pass": True, "fail": False}.get(self.criteria[key])
 
     @property
-    def static_refinement_ok(self) -> bool:
-        """Compiler accepted required refinement obligations without forbidden runtime constructors."""
-        return self.check_ok and self.interface_ok and self.negative_rejects_ok and self.failure_stage != "policy"
+    def static_refinement_ok(self) -> bool | None:
+        return self._ok("static_refinement")
 
     @property
-    def dynamic_safety_ok(self) -> bool:
-        """Compiled and completed tests without runtime traps, panics, or contract violations."""
-        if not self.check_ok:
-            return False
-        if self.test_ok:
-            return True
-        diag_l = self.diagnostic.lower()
-        return not any(tok in diag_l for tok in ("trap", "panic", "contract", "refinement"))
+    def dynamic_safety_ok(self) -> bool | None:
+        return self._ok("dynamic_safety")
 
     @property
-    def functional_correctness_ok(self) -> bool:
-        """Compiled and passed all independent behavioral tests."""
-        return self.check_ok and self.test_ok
+    def functional_correctness_ok(self) -> bool | None:
+        return self._ok("functional_correctness")
 
 
 @dataclass(frozen=True)
@@ -126,7 +151,7 @@ class AttemptRecord:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     finish_reason: str = ""
-    effective_max_tokens: int = 0
+    effective_max_tokens: int | None = None
     effective_temperature: float | None = None
     wall_ms: int = 0
     shadow: ShadowGradeResult | None = None

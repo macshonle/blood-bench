@@ -137,6 +137,12 @@ PYTHON_CONTROL_TASKS: tuple[ControlTask, ...] = (
                 "        c.put('c', 3)\n"
                 "        self.assertIsNone(c.get('b'))\n"
                 "        self.assertEqual(c.get('a'), 10)\n\n"
+                "    def test_update_most_recent_keeps_other_resident(self):\n"
+                "        c = LRUCache(2)\n"
+                "        c.put('a', 1)\n"
+                "        c.put('b', 2)\n"
+                "        c.put('b', 3)\n"
+                "        self.assertEqual(c.get('a'), 1)\n\n"
                 "    def test_capacity_one_overwrite(self):\n"
                 "        c = LRUCache(1)\n"
                 "        c.put('x', 1)\n"
@@ -266,6 +272,7 @@ PYTHON_CONTROL_TASKS: tuple[ControlTask, ...] = (
                 "        self.assertLess(SemVer.parse('1.0.0-alpha.2'), SemVer.parse('1.0.0-alpha.10'))\n"
                 "        self.assertLess(SemVer.parse('1.0.0-alpha'), SemVer.parse('1.0.0-alpha.1'))\n\n"
                 "    def test_caret_major_and_zero(self):\n"
+                "        self.assertFalse(satisfies('1.2.2', '^1.2.3'))\n"
                 "        self.assertTrue(satisfies('1.9.0', '^1.2.3'))\n"
                 "        self.assertFalse(satisfies('2.0.0', '^1.2.3'))\n"
                 "        self.assertTrue(satisfies('0.2.9', '^0.2.3'))\n"
@@ -745,6 +752,10 @@ RUST_CONTROL_TASKS: tuple[ControlTask, ...] = (
                 "tests/integration.rs",
                 "use rle_codec::{decode, encode, DecodeError};\n\n"
                 "#[test]\n"
+                "fn adjacent_distinct_bytes() {\n"
+                "    assert_eq!(encode(&[1, 2]), vec![1, 1, 1, 2]);\n"
+                "}\n\n"
+                "#[test]\n"
                 "fn long_run_splits_at_255() {\n"
                 "    let src = vec![b'A'; 300];\n"
                 "    let enc = encode(&src);\n"
@@ -1034,7 +1045,8 @@ def grade_control_workspace(task: ControlTask, root: Path, *, timeout_s: float =
         task_id=task.id,
         check_ok=out.ok,
         test_ok=out.ok,
-        negative_rejects_ok=True,
+        negative_rejects_ok=None,
+        interface_ok=None,
         diagnostic=diag,
         wall_ms=out.wall_ms,
     )
@@ -1092,6 +1104,8 @@ def evaluate_control_task(
     last_finish_reason = ""
     last_content = ""
     turns_used = 0
+    if max_turns < 1:
+        raise ValueError("max_turns must be positive")
 
     with tempfile.TemporaryDirectory(prefix=f"ctrl_oc_{task.id}_") as tmp:
         ws = OpenCodeWorkspace(
@@ -1173,23 +1187,21 @@ def evaluate_control_task(
                     }
                 )
 
-        # Restore protected files from in-memory specs before grading so `shell` edits cannot tamper with tests.
-        initial_files = dict(task.files)
-        for rel_path in task.protected_files:
-            if rel_path in initial_files:
-                dest = ws._resolve_safe(rel_path)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(initial_files[rel_path], encoding="utf-8")
-        grade = grade_control_workspace(task, ws.root, timeout_s=timeout_s)
+        files, diff = ws.submission(dict(task.files))
+        with tempfile.TemporaryDirectory(prefix="ctrl_grade_") as clean:
+            grading = OpenCodeWorkspace(Path(clean), files=files)
+            grade = grade_control_workspace(task, grading.root, timeout_s=timeout_s)
         attempt = AttemptRecord(
             attempt=1,
             raw_response=last_content,
-            extracted_code="",
+            extracted_code=diff,
             grade=grade,
             prompt_tokens_est=_estimate_messages_tokens(messages),
             prompt_tokens=total_prompt_tokens,
             completion_tokens=total_completion_tokens,
             finish_reason=last_finish_reason,
+            effective_max_tokens=turn.effective_max_tokens,
+            effective_temperature=turn.effective_temperature,
             wall_ms=total_model_ms,
         )
         return TaskRun(

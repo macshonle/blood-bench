@@ -7,6 +7,7 @@ Tracks `edit_success_rate`, tool turns to green, and on-demand `skill` loading.
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import shlex
@@ -22,7 +23,6 @@ from typing import Any
 from .catalog import TINY_ANCHOR_OPENCODE
 from .runner import (
     PACKAGE_MANIFEST,
-    extract_function_body,
     grade_shadow_pair,
     grade_solution,
     parse_blood_cmd,
@@ -170,6 +170,8 @@ class ModelTurn:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     finish_reason: str = ""
+    effective_max_tokens: int | None = None
+    effective_temperature: float | None = None
 
 
 def parse_fallback_tool_calls(content: str) -> list[dict[str, Any]]:
@@ -201,7 +203,7 @@ def parse_fallback_tool_calls(content: str) -> list[dict[str, Any]]:
 
 
 class OpenCodeWorkspace:
-    """Sandboxed workspace implementing OpenCode's core tool palette."""
+    """Temporary workspace. The host shell requires an external sandbox for untrusted code."""
 
     PROTECTED_FILES: frozenset[str] = frozenset({"tests.blood", "package.blood"})
     IGNORED_DIRS: tuple[str, ...] = (".blood_store", "__pycache__", "target")
@@ -262,6 +264,24 @@ class OpenCodeWorkspace:
 
     def read_main_code(self) -> str:
         return (self.root / "main.blood").read_text(encoding="utf-8")
+
+    def submission(self, original: dict[str, str]) -> tuple[dict[str, str], str]:
+        """Copy only declared, editable regular files. Keep tests and manifests pristine."""
+        files = original.copy()
+        changes = []
+        for name in sorted(original.keys() - self._protected_files):
+            path = self.root / name
+            if not path.is_file() or path.resolve() != path:
+                del files[name]
+            else:
+                files[name] = path.read_text(encoding="utf-8", errors="replace")
+            if files.get(name) != original[name]:
+                changes.extend(difflib.unified_diff(
+                    original[name].splitlines(keepends=True),
+                    files.get(name, "").splitlines(keepends=True),
+                    fromfile=f"a/{name}", tofile=f"b/{name}" if name in files else "/dev/null",
+                ))
+        return files, "".join(changes)
 
     def _resolve_safe(self, rel_path: str) -> Path:
         target = (self.root / rel_path).resolve()
@@ -580,6 +600,8 @@ def chat_complete_tools(
         prompt_tokens=int(usage.get("prompt_tokens") or 0),
         completion_tokens=int(usage.get("completion_tokens") or 0),
         finish_reason=str(choice.get("finish_reason") or ""),
+        effective_max_tokens=payload.get("max_completion_tokens", payload.get("max_tokens")),
+        effective_temperature=payload.get("temperature"),
     )
 
 
@@ -620,6 +642,8 @@ def evaluate_task_opencode(
     last_finish_reason = ""
     last_content = ""
     turns_used = 0
+    if max_turns < 1:
+        raise ValueError("max_turns must be positive")
 
     with tempfile.TemporaryDirectory(prefix=f"blood_oc_{task.id}_") as tmp:
         ws = OpenCodeWorkspace(
@@ -712,9 +736,7 @@ def evaluate_task_opencode(
             and task.shadow_scaffold_unrefined
             and task.shadow_fn_name
         ):
-            body = extract_function_body(final_code, task.shadow_fn_name)
-            if body:
-                shadow = grade_shadow_pair(task, body, blood_cmd=blood_cmd, timeout_s=timeout_s)
+            shadow = grade_shadow_pair(task, code=final_code, blood_cmd=blood_cmd, timeout_s=timeout_s)
         prompt_tokens_est = _estimate_messages_tokens(messages)
         attempt = AttemptRecord(
             attempt=1,
@@ -725,6 +747,8 @@ def evaluate_task_opencode(
             prompt_tokens=total_prompt_tokens,
             completion_tokens=total_completion_tokens,
             finish_reason=last_finish_reason,
+            effective_max_tokens=turn.effective_max_tokens,
+            effective_temperature=turn.effective_temperature,
             wall_ms=total_model_ms,
             shadow=shadow,
         )

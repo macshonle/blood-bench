@@ -29,6 +29,7 @@ from .schema import (
 
 CODE_BLOCK_RE = re.compile(r"```(?:blood)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 PINNED_BLOOD_VERSION = "0.0.28"
+PINNED_BLOOD_BUILD = "43475fb3"
 
 
 @dataclass(frozen=True)
@@ -110,7 +111,7 @@ def check_pinned_blood_version(outcome: CommandOutcome, expected: str = PINNED_B
     if not outcome.ok:
         return False
     banner = (outcome.stdout + " " + outcome.stderr).strip()
-    return expected in banner
+    return bool(re.search(rf"\bblood {re.escape(expected)} \(#{PINNED_BLOOD_BUILD}(?:,|\))", banner))
 
 
 def extract_blood_code(response_text: str) -> str:
@@ -201,11 +202,38 @@ def _sig_matches(required: str, declared_lines: list[str]) -> bool:
     for line in declared_lines:
         if line == norm_req:
             return True
-        if line.startswith(norm_req) and len(line) > len(norm_req):
+        if not required.startswith("pub fn ") and line.startswith(norm_req) and len(line) > len(norm_req):
             nxt = line[len(norm_req)]
             if nxt in (" ", "=", "(", "<", "{", ":"):
                 return True
     return False
+
+
+def _consumer_source(signatures: tuple[str, ...]) -> str:
+    """Compile a forwarding call from another namespace for each catalog function.
+
+    The catalog uses simple positional parameters, including mut/move, and
+    optional needs/fails clauses. Fail closed if that grammar is extended.
+    """
+    names = {
+        sig.split()[2] for sig in signatures
+        if sig.startswith(("pub enum ", "pub struct ", "pub type ", "pub service "))
+    }
+    lines = ["namespace bench_consumer"]
+    for sig in signatures:
+        if not sig.startswith("pub fn "):
+            continue
+        qualified = re.sub(
+            r"\b\w+\b", lambda m: "bench_task." + m[0] if m[0] in names else m[0], sig
+        )
+        match = re.fullmatch(r"pub fn (\w+)\(([^()]*)\)(.*)", qualified)
+        if not match:
+            raise ValueError(f"Unsupported contract signature {sig!r}")
+        name, params, tail = match.groups()
+        args = ", ".join(p.split(":", 1)[0].strip() for p in params.split(","))
+        propagate = "?" if " fails " in tail else ""
+        lines.append(f"priv fn consume_{name}({params}){tail} {{ bench_task.{name}({args}){propagate} }}")
+    return "\n".join(lines) + "\n"
 
 
 def _verify_public_interface(
@@ -213,10 +241,10 @@ def _verify_public_interface(
     pkg_dir: Path,
     required_signatures: tuple[str, ...],
     timeout_s: float,
-) -> tuple[bool, str]:
-    """Check exported `bench_task.*` public signatures via `blood map --sig 'bench_task.*'`."""
+) -> tuple[bool | None, str]:
+    """Check exact function contracts and compile qualified calls outside bench_task."""
     if not required_signatures:
-        return True, ""
+        return None, ""
     sig_res = run_cmd(
         (*base, "--db", ".blood_store", "map", "--sig", "bench_task.*"),
         cwd=pkg_dir,
@@ -231,8 +259,57 @@ def _verify_public_interface(
     ]
     missing = [req for req in required_signatures if not _sig_matches(req, declared_lines)]
     if missing:
-        return False, "Interface mismatch in `bench_task.*`; missing required public declarations: " + "; ".join(missing)
+        return False, "Interface mismatch in bench_task.*; missing required public declarations: " + "; ".join(missing)
+    (pkg_dir / "consumer.blood").write_text(_consumer_source(required_signatures), encoding="utf-8")
+    consumer = run_cmd((*base, "--db", ".blood_store", "check"), cwd=pkg_dir, timeout_s=timeout_s)
+    if not consumer.ok:
+        return False, "Public consumer failed: " + (consumer.stderr or consumer.stdout).strip()
     return True, ""
+
+
+def _negative_probes(
+    task: Task, code: str, root: Path, base: tuple[str, ...], timeout_s: float
+) -> tuple[bool | None, str]:
+    if not task.negative_compile_cases:
+        return None, ""
+    errors = []
+    for idx, snippet in enumerate(task.negative_compile_cases):
+        pkg = root / f"pkg_neg_{idx}"
+        _prepare_package(pkg, code.rstrip() + "\n\n" + snippet + "\n")
+        result = run_cmd((*base, "--db", ".blood_store", "check"), cwd=pkg, timeout_s=timeout_s)
+        diag = (result.stderr + "\n" + result.stdout).strip()
+        if result.ok:
+            errors.append(f"Refinement failure: invalid case {idx} unexpectedly passed blood check.")
+        elif result.timed_out or not re.search(r"(?m)^\[check\] rejected contract_violation_static:", diag):
+            errors.append(f"Probe {idx} lacked a static contract violation (timeout={result.timed_out}): {diag[:300]}")
+    return not errors, "\n".join(errors)
+
+
+def _test_outcome(result: CommandOutcome) -> tuple[bool | None, str, str]:
+    """Interpret the pinned compiler's structured test observations, never user text."""
+    if result.timed_out:
+        return None, "timeout", "Blood test timed out"
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        report = {}
+    if not isinstance(report, dict) or not report.get("executed") or report.get("refused") or report.get("skipped"):
+        return None, "harness", (result.stderr or result.stdout or "No tests executed").strip()
+    if result.ok and report.get("ok") and report.get("passed") == report["executed"]:
+        return True, "", ""
+    failures = [
+        choice["observation"] for choice in report.get("choices", [])
+        if choice.get("observation") and choice["observation"]["stop"] != "Complete"
+    ]
+    details = [obs.get("detail", "").strip() for obs in failures]
+    diag = "\n".join(details) or "Blood test failed without an observation"
+    if any(obs["stop"] in ("Timeout", "TimedOut") or obs.get("budget_reached") for obs in failures):
+        return None, "timeout", diag
+    if any(detail.startswith(("blood trap:", "blood panic:")) for detail in details):
+        return False, "trap", diag
+    if details and all(detail.startswith("blood failure:") for detail in details):
+        return False, "assertion", diag
+    return None, "harness", diag
 
 
 def grade_solution(
@@ -242,157 +319,118 @@ def grade_solution(
     blood_cmd: str = "blood",
     timeout_s: float = 30.0,
 ) -> GradeResult:
-    """Grade one Blood solution in an isolated temp package via blood check/show/test."""
+    """Grade public visibility, static rejections and behavior independently."""
     base = parse_blood_cmd(blood_cmd)
     start = time.perf_counter()
-    if task.forbidden_patterns:
-        cleaned = _strip_line_comments(code)
-        for pattern, reason in task.forbidden_patterns:
-            if re.search(pattern, cleaned):
-                return GradeResult(
-                    task_id=task.id,
-                    check_ok=False,
-                    test_ok=False,
-                    negative_rejects_ok=False,
-                    diagnostic=f"Policy violation: {reason}",
-                    wall_ms=int((time.perf_counter() - start) * 1000),
-                    interface_ok=False,
-                    failure_stage="policy",
-                )
+    check_ok = False
+    interface_ok = negative_ok = test_ok = None
+    test_kind = ""
+
+    def finish(stage: str, diagnostic: str) -> GradeResult:
+        statuses = {}
+        if task.required_signatures and interface_ok is None:
+            statuses["interface"] = "unrun"
+        if task.negative_compile_cases and negative_ok is None:
+            statuses["static_refinement"] = "unrun"
+        return GradeResult(
+            task.id, check_ok, test_ok, negative_ok, diagnostic,
+            int((time.perf_counter() - start) * 1000), interface_ok=interface_ok,
+            failure_stage=stage, test_failure_kind=test_kind, criteria=statuses,
+        )
+
+    for pattern, reason in task.forbidden_patterns:
+        if re.search(pattern, _strip_line_comments(code)):
+            return finish("policy", f"Policy violation: {reason}")
     with tempfile.TemporaryDirectory(prefix=f"blood_bench_{task.id}_") as tmp:
         root = Path(tmp)
         main_pkg = root / "pkg_main"
-        combined = code.rstrip() + "\n\n" + task.test_harness.lstrip()
-        _prepare_package(main_pkg, combined)
+        _prepare_package(main_pkg, code)
+        tests = "namespace bench_task\n\n" + task.test_harness + "\n" + task.hidden_test_harness
+        (main_pkg / "tests.blood").write_text(tests, encoding="utf-8")
+        checked = run_cmd((*base, "--db", ".blood_store", "check"), cwd=main_pkg, timeout_s=timeout_s)
+        if not checked.ok:
+            diag = "Blood check timed out" if checked.timed_out else (checked.stderr or checked.stdout).strip()
+            return finish("check", diag)
+        check_ok = True
+        negative_ok, neg_diag = _negative_probes(task, code, root, base, timeout_s)
+        interface_ok, iface_diag = _verify_public_interface(base, main_pkg, task.required_signatures, timeout_s)
+        if interface_ok is False:
+            return finish("interface", iface_diag)
+        tested = run_cmd((*base, "--db", ".blood_store", "--json", "test"), cwd=main_pkg, timeout_s=timeout_s)
+        test_ok, test_kind, diag = _test_outcome(tested)
+        if not test_ok:
+            return finish("test", diag)
+        if task.helper_probe:
+            # An independent intervention tests use of the returned value,
+            # including dead calls that would fool a search for the name.
+            name = task.shadow_type_site[0]
+            bounds = _function_body_bounds(code, name)
+            if not bounds:
+                return finish("helper", f"Missing unique helper {name}")
+            probe_pkg = root / "pkg_helper"
+            altered = code[:bounds[0]] + task.helper_probe_body + code[bounds[1]:]
+            _prepare_package(probe_pkg, altered)
+            (probe_pkg / "tests.blood").write_text("namespace bench_task\n" + task.helper_probe, encoding="utf-8")
+            probe = run_cmd((*base, "--db", ".blood_store", "--json", "test"), cwd=probe_pkg, timeout_s=timeout_s)
+            probe_ok, _, _ = _test_outcome(probe)
+            if probe_ok is not True:
+                return finish("helper", f"Could not verify the result from {name} is used.")
+        if negative_ok is False:
+            return finish("negative_probe", neg_diag)
+        return finish("passed", "")
 
-        check_res = run_cmd(
-            (*base, "--db", ".blood_store", "check"),
-            cwd=main_pkg,
-            timeout_s=timeout_s,
-        )
-        if not check_res.ok:
-            diag = (check_res.stderr or check_res.stdout).strip()
-            return GradeResult(
-                task_id=task.id,
-                check_ok=False,
-                test_ok=False,
-                negative_rejects_ok=False,
-                diagnostic=diag,
-                wall_ms=int((time.perf_counter() - start) * 1000),
-                interface_ok=False,
-                failure_stage="check",
-            )
 
-        iface_ok, iface_diag = _verify_public_interface(
-            base, main_pkg, task.required_signatures, timeout_s
-        )
-        if not iface_ok:
-            return GradeResult(
-                task_id=task.id,
-                check_ok=True,
-                test_ok=False,
-                negative_rejects_ok=False,
-                diagnostic=iface_diag,
-                wall_ms=int((time.perf_counter() - start) * 1000),
-                interface_ok=False,
-                failure_stage="interface",
-            )
+def _mask_literals(code: str) -> str:
+    """Mask comments and string literals while preserving all source offsets."""
+    return re.sub(r'//[^\n]*|r(?P<hashes>#+)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"',
+                  lambda m: " " * len(m[0]), code, flags=re.DOTALL)
 
-        test_res = run_cmd(
-            (*base, "--db", ".blood_store", "test"),
-            cwd=main_pkg,
-            timeout_s=timeout_s,
-        )
-        if not test_res.ok:
-            diag = (test_res.stderr or test_res.stdout).strip()
-            return GradeResult(
-                task_id=task.id,
-                check_ok=True,
-                test_ok=False,
-                negative_rejects_ok=False,
-                diagnostic=diag,
-                wall_ms=int((time.perf_counter() - start) * 1000),
-                interface_ok=True,
-                failure_stage="test",
-            )
 
-        for idx, neg_snippet in enumerate(task.negative_compile_cases):
-            neg_pkg = root / f"pkg_neg_{idx}"
-            _prepare_package(neg_pkg, code.rstrip() + "\n\n" + neg_snippet + "\n")
-            neg_res = run_cmd(
-                (*base, "--db", ".blood_store", "check"),
-                cwd=neg_pkg,
-                timeout_s=timeout_s,
-            )
-            neg_diag = (neg_res.stderr + "\n" + neg_res.stdout).strip()
-            if neg_res.ok:
-                return GradeResult(
-                    task_id=task.id,
-                    check_ok=True,
-                    test_ok=True,
-                    negative_rejects_ok=False,
-                    diagnostic=f"Refinement failure: invalid case {idx} unexpectedly passed blood check.",
-                    wall_ms=int((time.perf_counter() - start) * 1000),
-                    interface_ok=True,
-                    failure_stage="negative_probe",
-                )
-            if neg_res.timed_out or "contract_violation_static" not in neg_diag:
-                return GradeResult(
-                    task_id=task.id,
-                    check_ok=True,
-                    test_ok=True,
-                    negative_rejects_ok=False,
-                    diagnostic=(
-                        f"Refinement probe {idx} failed without contract_violation_static "
-                        f"(timed_out={neg_res.timed_out}): {neg_diag[:240]}"
-                    ),
-                    wall_ms=int((time.perf_counter() - start) * 1000),
-                    interface_ok=True,
-                    failure_stage="negative_probe",
-                )
-
-    return GradeResult(
-        task_id=task.id,
-        check_ok=True,
-        test_ok=True,
-        negative_rejects_ok=True,
-        diagnostic="",
-        wall_ms=int((time.perf_counter() - start) * 1000),
-        interface_ok=True,
-        failure_stage="passed",
-    )
+def _function_body_bounds(code: str, fn_name: str) -> tuple[int, int] | None:
+    masked = _mask_literals(code)
+    pattern = rf"\bfn\s+{re.escape(fn_name)}\s*\([^)]*\)[^{{;]*\{{"
+    matches = list(re.finditer(pattern, masked))
+    if len(matches) != 1:
+        return None
+    start = matches[0].end()
+    depth = 1
+    for idx in range(start, len(masked)):
+        if masked[idx] == "{":
+            depth += 1
+        elif masked[idx] == "}":
+            depth -= 1
+            if not depth:
+                return start, idx
+    return None
 
 
 def extract_function_body(code: str, fn_name: str) -> str | None:
-    """Extract the brace-balanced body of `pub fn <fn_name>(...) ... { <body> }` from Blood source."""
-    pattern = re.compile(rf"\b(?:pub\s+)?fn\s+{re.escape(fn_name)}\s*\([^)]*\)[^{{]*\{{")
-    match = pattern.search(code)
-    if not match:
+    """Extract a simple Blood function body for diagnostics, never for live grading."""
+    bounds = _function_body_bounds(code, fn_name)
+    return code[slice(*bounds)].strip() if bounds else None
+
+
+def _unrefine(code: str, site: tuple[str, int | None, str, str]) -> str | None:
+    """Rewrite exactly one scalar annotation in a catalog shadow signature."""
+    name, param, refined, raw = site
+    masked = _mask_literals(code)
+    decl = rf"\bfn\s+{re.escape(name)}\s*\((?P<args>[^()]*)\)\s*->\s*(?P<ret>[\w.]+)"
+    matches = list(re.finditer(decl, masked))
+    if len(matches) != 1:
         return None
-    idx = match.end()
-    depth = 1
-    in_str = False
-    escape = False
-    while idx < len(code) and depth > 0:
-        ch = code[idx]
-        if in_str:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_str = False
-        else:
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-        idx += 1
-    if depth != 0:
+    match = matches[0]
+    if param is None:
+        start, end = match.span("ret")
+    else:
+        args = list(re.finditer(r":\s*([\w.]+)", match["args"]))
+        if param >= len(args):
+            return None
+        start, end = args[param].span(1)
+        start += match.start("args")
+        end += match.start("args")
+    if masked[start:end] not in (refined, "bench_task." + refined):
         return None
-    return code[match.end() : idx - 1].strip()
+    return code[:start] + raw + code[end:]
 
 
 def _classify_refined_error(diag: str) -> str:
@@ -405,51 +443,58 @@ def _classify_refined_error(diag: str) -> str:
 
 def grade_shadow_pair(
     task: Task,
-    body: str,
+    body: str | None = None,
     *,
+    code: str | None = None,
     blood_cmd: str = "blood",
     timeout_s: float = 30.0,
 ) -> ShadowGradeResult:
-    """Grade the exact same function body under refined vs. unrefined scaffolds."""
-    if not task.shadow_scaffold_refined or not task.shadow_scaffold_unrefined:
-        raise ValueError(f"Task `{task.id}` does not define paired shadow scaffolds.")
-    refined_code = task.shadow_scaffold_refined.replace("{{BODY}}", body)
-    unrefined_code = task.shadow_scaffold_unrefined.replace("{{BODY}}", body)
-    # Drop forbidden_patterns so runtime-constructor trap behavior can be measured directly.
-    refined_task = replace(task, forbidden_patterns=())
-    unrefined_task = replace(
-        task,
-        forbidden_patterns=(),
-        required_signatures=(),
+    """Compare the submitted program with one annotation removed.
+
+    The body-only API is for canonical verify-shadow fixtures. Live calls pass
+    the entire submission to preserve names, auxiliary functions and bindings.
+    """
+    site = task.shadow_type_site
+    if not site:
+        raise ValueError(f"Task {task.id} has no shadow type site")
+    if (body is None) == (code is None):
+        raise ValueError("Pass either fixture body or submitted code")
+    if code is None:
+        code = task.shadow_scaffold_refined.replace("{{BODY}}", body)
+    unrefined = _unrefine(code, site)
+    if unrefined is None:
+        unrun = GradeResult(
+            task.id, False, None, None, "No unique refined type annotation", 0,
+            failure_stage="shadow", criteria={"static_refinement": "unrun", "interface": "unrun"},
+        )
+        return ShadowGradeResult(task.id, unrun, unrun, "unpaired_submission")
+
+    # Keep runtime constructors visible to both shadows. Only the main grade
+    # applies a static-only policy. All unaffected API checks remain active.
+    ref_task = replace(task, forbidden_patterns=())
+    raw_task = replace(
+        ref_task,
+        required_signatures=tuple(_unrefine(sig, site) or sig for sig in task.required_signatures),
         negative_compile_cases=(),
     )
-    ref_grade = grade_solution(refined_task, refined_code, blood_cmd=blood_cmd, timeout_s=timeout_s)
-    unref_grade = grade_solution(unrefined_task, unrefined_code, blood_cmd=blood_cmd, timeout_s=timeout_s)
-
-    if ref_grade.passed and unref_grade.passed:
+    ref = grade_solution(ref_task, code, blood_cmd=blood_cmd, timeout_s=timeout_s)
+    raw = grade_solution(raw_task, unrefined, blood_cmd=blood_cmd, timeout_s=timeout_s)
+    err_kind = _classify_refined_error(ref.diagnostic) if not ref.check_ok else ""
+    if "helper" in (ref.failure_stage, raw.failure_stage):
+        regime = "helper_not_exercised"
+    elif ref.passed and raw.passed:
         regime = "both_pass"
-    elif not ref_grade.check_ok and unref_grade.check_ok and not unref_grade.test_ok:
+    elif err_kind in ("type_mismatch", "contract_violation_static") and raw.test_ok is False:
         regime = "compiler_caught_bug"
-    elif not ref_grade.check_ok and unref_grade.passed:
-        regime = "compiler_rejected_valid"
-    elif ref_grade.check_ok and not ref_grade.test_ok and unref_grade.check_ok and not unref_grade.test_ok:
-        diag_l = (ref_grade.diagnostic + " " + unref_grade.diagnostic).lower()
-        if any(tok in diag_l for tok in ("trap", "panic", "contract", "refinement")):
-            regime = "runtime_trap_both"
-        else:
-            regime = "compiler_missed_bug"
-    elif not ref_grade.check_ok and not unref_grade.check_ok:
+    elif not ref.check_ok and raw.passed:
+        regime = "refined_rejected_unrefined_tests_passed"
+    elif ref.test_ok is False and raw.test_ok is False:
+        regime = "runtime_trap_both" if ref.test_failure_kind == raw.test_failure_kind == "trap" else "compiler_missed_bug"
+    elif not ref.check_ok and not raw.check_ok:
         regime = "both_compile_fail"
     else:
         regime = "other"
-    err_kind = _classify_refined_error(ref_grade.diagnostic) if not ref_grade.check_ok else ""
-    return ShadowGradeResult(
-        task_id=task.id,
-        refined=ref_grade,
-        unrefined=unref_grade,
-        regime=regime,
-        refined_error_kind=err_kind,
-    )
+    return ShadowGradeResult(task.id, ref, raw, regime, err_kind)
 
 
 def chat_complete_rich(
@@ -582,7 +627,7 @@ def evaluate_task(
             p_toks = 0
             c_toks = 0
             f_reason = ""
-            eff_max = 0
+            eff_max = None
             eff_temp = None
         code = extract_blood_code(raw)
         grade = grader(task, code)
@@ -593,11 +638,7 @@ def evaluate_task(
             and task.shadow_scaffold_unrefined
             and task.shadow_fn_name
         ):
-            body = extract_function_body(code, task.shadow_fn_name)
-            if body is not None:
-                shadow_res = grade_shadow_pair(
-                    task, body, blood_cmd=blood_cmd, timeout_s=timeout_s
-                )
+            shadow_res = grade_shadow_pair(task, code=code, blood_cmd=blood_cmd, timeout_s=timeout_s)
         attempts.append(
             AttemptRecord(
                 attempt=attempt_idx,
