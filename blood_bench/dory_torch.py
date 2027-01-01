@@ -199,15 +199,24 @@ def iter_lora_targets(
     - `placement="all"`: additionally includes GDP (`v_proj`, `k_proj`, `q_proj`,
       `z_proj`, `out_proj`) for overlapping interference ablations.
     - `scope="all"` targets all 52 layers; `scope="recurrent"` targets only the
-      24 middle recurrent-block layers (`n_input_layers .. n_input+n_recurrent-1`).
+      24 middle recurrent-block layers (`n_input_layers .. n_input+n_recurrent-1`);
+      `scope="recurrent_bridge"` adds the immediate prelude exit (`12:A, 13:F`)
+      and coda entry (`38:F`) boundary layers around the looped block.
     """
     if placement not in ("disjoint", "all"):
         raise ValueError(f"Unsupported LoRA placement: {placement!r}")
-    if scope not in ("all", "recurrent"):
+    if scope not in ("all", "recurrent", "recurrent_bridge"):
         raise ValueError(f"Unsupported LoRA scope: {scope!r}")
 
-    lo = cfg.n_input_layers if scope == "recurrent" else 0
-    hi = (cfg.n_input_layers + cfg.n_recurrent_layers) if scope == "recurrent" else cfg.num_hidden_layers
+    if scope == "recurrent":
+        lo = cfg.n_input_layers
+        hi = cfg.n_input_layers + cfg.n_recurrent_layers
+    elif scope == "recurrent_bridge":
+        lo = max(0, cfg.n_input_layers - 2)
+        hi = min(cfg.num_hidden_layers, cfg.n_input_layers + cfg.n_recurrent_layers + 1)
+    else:
+        lo = 0
+        hi = cfg.num_hidden_layers
     w = cfg.hidden_size
     kd = cfg.linear_num_key_heads * cfg.linear_key_head_dim
     vd = cfg.linear_num_value_heads * cfg.linear_value_head_dim

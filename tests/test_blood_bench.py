@@ -338,3 +338,47 @@ def test_opencode_tool_output_truncation_and_read_pagination(tmp_path: Path) -> 
         (tmp_path / f"f_{i:03d}.txt").write_text("x", encoding="utf-8")
     ok_gl, out_gl = ws_default.dispatch("glob", {"pattern": "*.txt"})
     assert ok_gl and "truncated to 100 of 105 matches" in out_gl
+
+
+def test_export_distill_source_dir_chunking_and_opencode_style(tmp_path: Path) -> None:
+    from blood_bench.runner import _chunk_blood_source
+
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("# Blood v0.0.28 Skill\n", encoding="utf-8")
+    src_dir = tmp_path / "blood_src"
+    (src_dir / "nested").mkdir(parents=True)
+    big_blood = (
+        "namespace ryu_demo\n\n"
+        + "\n\n".join(
+            f"pub fn step_{i}(x: u64) -> u64 {{\n    let acc: u64 = x + {i}\n    acc * 2\n}}"
+            for i in range(8)
+        )
+        + "\n"
+    )
+    (src_dir / "nested" / "ryu_float.blood").write_text(big_blood, encoding="utf-8")
+    # Hidden/store directories must be skipped.
+    (src_dir / ".blood_store").mkdir()
+    (src_dir / ".blood_store" / "ignored.blood").write_text("pub fn skip() -> u64 { 0 }\n", encoding="utf-8")
+
+    chunks = _chunk_blood_source(big_blood, max_chunk_chars=260)
+    assert len(chunks) >= 2
+    assert all("namespace ryu_demo" in c for c in chunks)
+
+    out = tmp_path / "distill_src.jsonl"
+    export_distill_pack(
+        out,
+        skill_path=skill,
+        source_dirs=(src_dir,),
+        max_chunk_chars=260,
+        include_repairs=False,
+        include_opencode_style=True,
+    )
+    rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+    src_rows = [r for r in rows if r["kind"] == "source_chunk"]
+    oc_rows = [r for r in rows if r["kind"] == "opencode_source_edit"]
+    assert len(src_rows) == len(chunks)
+    assert len(oc_rows) == len(chunks)
+    assert all("ignored.blood" not in str(r.get("source_file", "")) for r in src_rows)
+    assert all(r["mask_prior_assistant_turns"] is True for r in oc_rows)
+    assert all("<function=edit>" in r["target_completion"] for r in oc_rows)
+    assert all("// TODO: implement" in r["student_messages"][-1]["content"] for r in oc_rows)

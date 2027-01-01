@@ -142,6 +142,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip bundled examples larger than this many characters (default 2500; 0 disables cap)",
     )
     p_dist.add_argument(
+        "--source-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="Recursive directory of real .blood sources (e.g. Blood stdlib, Ryu, examples) to chunk and ingest",
+    )
+    p_dist.add_argument(
+        "--max-chunk-chars",
+        type=int,
+        default=3200,
+        help="Max character budget per top-level chunk from --source-dir (default 3200; 0 disables chunking)",
+    )
+    p_dist.add_argument(
         "--repair-log",
         type=Path,
         action="append",
@@ -149,6 +162,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Train-split run JSONL log to convert failed attempts into masked multi-turn repair records",
     )
     p_dist.add_argument("--no-repairs", action="store_true", help="Omit anti-Rust repair pairs")
+    p_dist.add_argument(
+        "--no-opencode-style",
+        action="store_true",
+        help="Disable OpenCode read/edit tool-call framing for --source-dir and --repair-log records",
+    )
     p_dist.add_argument("--out", type=Path, default=Path("runs/blood_v0_0_28_distill.jsonl"))
 
     p_vctrl = sub.add_parser(
@@ -226,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("--lora-rank", type=int, default=8)
     p_tr.add_argument("--lora-alpha", type=float, default=16.0)
     p_tr.add_argument("--lora-placement", choices=["disjoint", "all"], default="disjoint")
-    p_tr.add_argument("--lora-scope", choices=["all", "recurrent"], default="all")
+    p_tr.add_argument("--lora-scope", choices=["all", "recurrent", "recurrent_bridge"], default="all")
     p_tr.add_argument("--snapshot-loop", choices=["last", "mean", "first"], default="last")
     p_tr.add_argument("--no-grad-checkpoint", action="store_true")
     p_tr.add_argument("--max-records", type=int, default=0)
@@ -409,8 +427,11 @@ def main(argv: list[str] | None = None) -> int:
             extra_docs=tuple(args.extra_doc),
             examples_dir=args.examples_dir,
             max_example_chars=args.max_example_chars,
+            source_dirs=tuple(args.source_dir),
+            max_chunk_chars=args.max_chunk_chars,
             repair_logs=tuple(args.repair_log),
             include_repairs=not args.no_repairs,
+            include_opencode_style=not args.no_opencode_style,
         )
         digest = hashlib.sha256(args.out.read_bytes()).hexdigest()
         print(f"Exported {count} train-only distillation records to {args.out} (sha256={digest})")

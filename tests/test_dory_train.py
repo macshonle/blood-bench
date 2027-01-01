@@ -51,6 +51,7 @@ def test_iter_lora_targets_disjoint_vs_all() -> None:
     disjoint_all = iter_lora_targets(cfg, placement="disjoint", scope="all")
     overlapping_all = iter_lora_targets(cfg, placement="all", scope="all")
     disjoint_rec = iter_lora_targets(cfg, placement="disjoint", scope="recurrent")
+    disjoint_bridge = iter_lora_targets(cfg, placement="disjoint", scope="recurrent_bridge")
 
     # Disjoint placement must NEVER touch any linear_attention (GDP) layer.
     gdp_indices = {i for i, t in enumerate(cfg.layer_types) if t == "linear_attention"}
@@ -62,11 +63,18 @@ def test_iter_lora_targets_disjoint_vs_all() -> None:
     assert len(overlapping_all) > len(disjoint_all)
     assert any(int(k.split(".")[1]) in gdp_indices for k, _, _ in overlapping_all)
 
-    # Recurrent scope restricts strictly to layers 14..37.
-    assert len(disjoint_rec) < len(disjoint_all)
+    # Recurrent scope restricts strictly to layers 14..37 (32 targets).
+    assert len(disjoint_rec) == 32
     for key, _, _ in disjoint_rec:
         layer_idx = int(key.split(".")[1])
         assert cfg.n_input_layers <= layer_idx < cfg.n_input_layers + cfg.n_recurrent_layers
+
+    # Recurrent bridge adds immediate prelude exit (12:A, 13:F) + coda entry (38:F) => 40 targets.
+    assert len(disjoint_bridge) == 40
+    bridge_layers = {int(k.split(".")[1]) for k, _, _ in disjoint_bridge}
+    assert {12, 13, 38}.issubset(bridge_layers)
+    assert min(bridge_layers) == 12 and max(bridge_layers) == 38
+    assert sum(4 * (in_f + out_f) for _, in_f, out_f in disjoint_bridge) == 1_802_240
 
 
 def test_dory_train_refuses_non_train_records(tmp_path: Path) -> None:

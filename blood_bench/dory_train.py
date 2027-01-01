@@ -71,7 +71,7 @@ class DoryTrainConfig:
     lora_rank: int = 8
     lora_alpha: float = 16.0
     lora_placement: str = "disjoint"  # "disjoint" or "all"
-    lora_scope: str = "all"  # "all" or "recurrent"
+    lora_scope: str = "all"  # "all", "recurrent", or "recurrent_bridge"
     snapshot_loop: str = "last"  # "last", "mean", or "first"
     grad_checkpoint: bool = True
     max_records: int = 0  # 0 = use all train records
