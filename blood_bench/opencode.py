@@ -41,6 +41,11 @@ from .schema import (
 
 TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 
+# Match anomalyco/opencode packages/opencode/src/tool/truncate.ts defaults.
+OPENCODE_MAX_LINES = 2000
+OPENCODE_MAX_BYTES = 50 * 1024  # 50 KiB
+OPENCODE_GLOB_LIMIT = 100
+
 OPENCODE_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -211,14 +216,19 @@ class OpenCodeWorkspace:
         blood_cmd: str = "blood",
         skill_text: str | None = None,
         shell_timeout_s: float = 30.0,
+        max_output_lines: int = OPENCODE_MAX_LINES,
+        max_output_bytes: int = OPENCODE_MAX_BYTES,
     ) -> None:
         self.root = root.resolve()
         self.task = task
         self.blood_cmd = blood_cmd
         self.shell_timeout_s = shell_timeout_s
+        self.max_output_lines = max_output_lines
+        self.max_output_bytes = max_output_bytes
         self.edit_calls = 0
         self.edit_successes = 0
         self.skill_loaded = False
+        self._tool_output_seq = 0
         self._protected_files = protected_files if protected_files is not None else self.PROTECTED_FILES
 
         if task is not None:
@@ -266,23 +276,70 @@ class OpenCodeWorkspace:
     def _is_ignored(self, rel_posix: str) -> bool:
         return any(part in self.IGNORED_DIRS for part in rel_posix.split("/"))
 
+    def _truncate_output(self, text: str, *, direction: str = "head") -> str:
+        """Enforce OpenCode's central Truncate.output() policy (2,000 lines / 50 KiB).
+
+        When truncated, saves the full untruncated output to `.opencode/tool-output/`
+        and appends a hint so the model can inspect it with `read` or `grep`.
+        """
+        raw_bytes = text.encode("utf-8")
+        lines = text.splitlines()
+        if len(lines) <= self.max_output_lines and len(raw_bytes) <= self.max_output_bytes:
+            return text
+
+        self._tool_output_seq += 1
+        out_dir = self.root / ".opencode" / "tool-output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rel_saved = f".opencode/tool-output/tool_{self._tool_output_seq:04d}.txt"
+        (self.root / rel_saved).write_text(text, encoding="utf-8")
+
+        kept: list[str] = []
+        kept_bytes = 0
+        seq = reversed(lines) if direction == "tail" else iter(lines)
+        for ln in seq:
+            ln_bytes = len(ln.encode("utf-8")) + (1 if kept else 0)
+            if len(kept) >= self.max_output_lines or (kept_bytes + ln_bytes > self.max_output_bytes and kept):
+                break
+            if kept_bytes + ln_bytes > self.max_output_bytes:
+                # Single line exceeds byte cap; slice to fit cleanly on UTF-8 boundary.
+                clipped = ln.encode("utf-8")[-self.max_output_bytes:] if direction == "tail" else ln.encode("utf-8")[:self.max_output_bytes]
+                kept.append(clipped.decode("utf-8", errors="ignore"))
+                kept_bytes = len(clipped)
+                break
+            kept.append(ln)
+            kept_bytes += ln_bytes
+        if direction == "tail":
+            kept.reverse()
+
+        omitted_lines = max(0, len(lines) - len(kept))
+        omitted_bytes = max(0, len(raw_bytes) - kept_bytes)
+        notice = (
+            f"...[{omitted_lines} lines / {omitted_bytes} bytes truncated; "
+            f"full output saved to `{rel_saved}` — use `read` (offset/limit) or `grep` to inspect]"
+        )
+        body = "\n".join(kept)
+        return f"{notice}\n{body}" if direction == "tail" else f"{body}\n{notice}"
+
     def dispatch(self, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
         """Execute one OpenCode tool call and return `(ok, output_text)`."""
         if name == "read":
-            return self._tool_read(arguments)
-        if name == "grep":
-            return self._tool_grep(arguments)
-        if name == "glob":
-            return self._tool_glob(arguments)
-        if name == "edit":
-            return self._tool_edit(arguments)
-        if name == "write":
-            return self._tool_write(arguments)
-        if name == "shell":
-            return self._tool_shell(arguments)
-        if name == "skill":
-            return self._tool_skill(arguments)
-        return False, f"Error: unknown tool `{name}`."
+            ok, out = self._tool_read(arguments)
+        elif name == "grep":
+            ok, out = self._tool_grep(arguments)
+        elif name == "glob":
+            ok, out = self._tool_glob(arguments)
+        elif name == "edit":
+            ok, out = self._tool_edit(arguments)
+        elif name == "write":
+            ok, out = self._tool_write(arguments)
+        elif name == "shell":
+            ok, out = self._tool_shell(arguments)
+        elif name == "skill":
+            ok, out = self._tool_skill(arguments)
+        else:
+            return False, f"Error: unknown tool `{name}`."
+        direction = "tail" if name == "shell" else "head"
+        return ok, self._truncate_output(out, direction=direction)
 
     def _tool_read(self, args: dict[str, Any]) -> tuple[bool, str]:
         rel = str(args.get("path", "")).strip()
@@ -299,6 +356,9 @@ class OpenCodeWorkspace:
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
         sliced = lines[offset - 1 : offset - 1 + limit]
         numbered = [f"{offset + i}: {line}" for i, line in enumerate(sliced)]
+        end_line = offset + len(sliced) - 1
+        if end_line < len(lines):
+            numbered.append(f"(showing lines {offset}-{end_line} of {len(lines)}; use offset={end_line + 1} to read more)")
         return True, "\n".join(numbered)
 
     def _tool_grep(self, args: dict[str, Any]) -> tuple[bool, str]:
@@ -321,7 +381,7 @@ class OpenCodeWorkspace:
                 if rx.search(line):
                     hits.append(f"{rel_name}:{idx}: {line}")
                     if len(hits) >= 100:
-                        return True, "\n".join(hits) + "\n... (truncated)"
+                        return True, "\n".join(hits) + "\n... (truncated to 100 matches; use a narrower pattern)"
         return True, "\n".join(hits) if hits else "(no matches)"
 
     def _tool_glob(self, args: dict[str, Any]) -> tuple[bool, str]:
@@ -333,6 +393,9 @@ class OpenCodeWorkspace:
             for p in self.root.glob(pattern)
             if p.is_file() and not self._is_ignored(p.relative_to(self.root).as_posix())
         )
+        if len(matches) > OPENCODE_GLOB_LIMIT:
+            kept = matches[:OPENCODE_GLOB_LIMIT]
+            return True, "\n".join(kept) + f"\n... (truncated to {OPENCODE_GLOB_LIMIT} of {len(matches)} matches; use a narrower pattern)"
         return True, "\n".join(matches) if matches else "(no matching files)"
 
     def _tool_edit(self, args: dict[str, Any]) -> tuple[bool, str]:

@@ -305,3 +305,36 @@ def test_evaluate_task_opencode_loop() -> None:
     assert run.skill_loaded is True
     assert len(run.tool_trace) == 4
     assert run.attempts[0].wall_ms == 40
+
+
+def test_opencode_tool_output_truncation_and_read_pagination(tmp_path: Path) -> None:
+    task = get_tasks(split=Split.EVAL)[0]
+    ws = OpenCodeWorkspace(
+        tmp_path,
+        task=task,
+        max_output_lines=20,
+        max_output_bytes=1024,
+    )
+
+    # Oversized shell output preserves the tail and saves the full output under .opencode/tool-output/.
+    ok_sh, out_sh = ws.dispatch(
+        "shell",
+        {"command": "python3 -c 'for i in range(1, 80): print(f\"line-{i:03d}-payload\")'"},
+    )
+    assert ok_sh
+    assert "truncated; full output saved to `.opencode/tool-output/tool_0001.txt`" in out_sh
+    assert "line-079-payload" in out_sh
+    assert "line-001-payload" not in out_sh
+
+    # Saved tool output is readable via `read` (and paginated with next offset hint).
+    ok_rd, out_rd = ws.dispatch("read", {"path": ".opencode/tool-output/tool_0001.txt", "offset": 1, "limit": 5})
+    assert ok_rd
+    assert "line-001-payload" in out_rd
+    assert "use offset=6 to read more" in out_rd
+
+    # Glob caps at OPENCODE_GLOB_LIMIT (100) under default OpenCode output limits.
+    ws_default = OpenCodeWorkspace(tmp_path, task=task)
+    for i in range(105):
+        (tmp_path / f"f_{i:03d}.txt").write_text("x", encoding="utf-8")
+    ok_gl, out_gl = ws_default.dispatch("glob", {"pattern": "*.txt"})
+    assert ok_gl and "truncated to 100 of 105 matches" in out_gl
