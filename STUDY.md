@@ -1,6 +1,6 @@
 # Blood-Bench study of initial recurrent state and layer-disjoint LoRA
 
-**Status as of January 1, 2027.** The saved baseline and Wave 1 scores describe development runs on earlier graders. **Re-establish all baselines on the hardened fixtures before comparing adapters.** The existing `confirm8` tasks are development-observed. The [proposed blind confirmation split](docs/confirm_v2.md) requires review and a separate freeze.
+**Status as of January 1, 2027.** The historical scores in Section 5 describe development runs on earlier graders. **Re-establish baselines on the hardened fixtures at the current budgets before comparing adapters.** The existing `confirm8` tasks are development-observed. The [proposed blind confirmation split](docs/confirm_v2.md) requires review and a separate freeze.
 
 The MIT-licensed public benchmark targets Blood `v0.0.28` build `#43475fb3`. The study compares Dory 2.0 4B (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`), Nemotron 3 Nano 30B-A3B (`nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16`) and the frontier reference `gpt-6-luna`. Model weights, third-party data, local logs and checkpoints remain outside the public repository.
 
@@ -30,9 +30,11 @@ The proposed Dory `recurrent_bridge` scope spans layers 12–38 around the 24-la
 
 ## 2. Evaluation protocol
 
+- **Precision.** Use only dense BF16 checkpoints for all primary experiments. Defer quantization studies until the primary hypotheses are resolved.
 - **Frozen-model comparison.** Hold the supplied language guide and tasks fixed. Record actual request limits, supported decoding controls, and tool access. A common prompt does not equalize different tokenizers or backend policies.
 - **Adapter comparison.** Hold the base checkpoint, harness, tool schema, decoding settings, and budget fixed within each comparison. Report paired task outcomes, including wins, losses, ties and uncertainty. Vary training seeds separately from inference seeds. Changing an inference seed at temperature zero does not establish independent replication.
 - **Direct generation.** Report the first attempt (`@1`) and success within the specified repair budget (`@all`). A repair follows compiler feedback and is dependent on the previous attempt.
+- **OpenCode turn budget.** Request 2,048 output tokens per model turn by passing `--max-tokens 2048` to `run --harness opencode`, `run-control` and `run-plan`.
 - **OpenCode Build.** Report the final graded workspace after the tool loop. Record changes to source files, tool turns and exact edit applications separately. Successful replacement of a string says little about the correctness of the resulting program.
 - **Cost.** Record prompt tokens, completion tokens, their sum, model wall time, grading time and peak memory separately. Effective throughput is completion tokens divided by total model-request time, which includes prefill. A decode-only comparison requires repeated measurements at matched prompt and output lengths with cached generation timed separately.
 
@@ -52,6 +54,14 @@ Use the language-only v3 pack and the same examples, order, update count, precis
 **Retention.** Cross frozen and `S0_blood` with `no_anchor` and `tiny_anchor` at `run --distractor-tokens` 0, 2048 and 4096. Use the same adapter and the same synthetic archive at each length. The prefix follows the system instruction and precedes the task in the first user message. Both the state and any anchor therefore precede the distractor. Record the requested length, prefix digest and actual prompt usage. Compare the paired state gain over frozen within each anchor at each length, then its change from length zero. Flag truncation or context overflow explicitly. Use direct `@1` first and analyze repairs and OpenCode separately, with guide access disabled for OpenCode.
 
 **Latency and deployment.** Use [bench_latency.py](scripts/bench_latency.py) on dense Torch and MLX Dory checkpoints. For batch one and four passes, compare frozen, S0, unmerged LoRA and the same LoRA merged into the weights. Match token IDs, precision and device within backend. Use 512, 2,048 and 4,096 prompt tokens and 256 forced single-token cached steps. Interleave arms with a fixed seed, discard two warmups and report medians and IQRs over seven trials per condition. Check merged/unmerged logit agreement at prefill and the final decode step. Report model-side TTFT through prefill logits including cache creation and state seeding, and TPOT in milliseconds per cached step. Exclude tokenization, sampling, network, loading and merge time. These timings describe steady-state compute. For multi-tenant hot-swap serving compare S0 with unmerged LoRA and measure adapter switch time and memory separately. For a dedicated deployment compare with merged LoRA and disclose merge time and storage per variant.
+
+### Dory 2.0 4B pilot on Apple M1 Pro
+
+These measurements used dense BF16 on MLX with four recurrent passes. The adapter measurements used Wave 1 checkpoints.
+
+- **Cached decode.** At 512, 2,048 and 4,096 prompt tokens, median time per token with `S0_blood` stayed within 0.06% of frozen. Unmerged LoRA added 4.22%, 4.08% and 4.05%, respectively. Merged LoRA added 4.17% at 512 and stayed within 0.06% of frozen at both longer lengths.
+- **Retention.** From zero to 4,096 distractor tokens, mean `rel_state_l2` across the 11 final-loop GDP sites fell from 0.363 to 0.331 with `no_anchor` and from 0.397 to 0.359 with `tiny_anchor`. `S0_blood` retained **92.8%** and **79.3%** of its respective NLL gains over frozen. [The probe](scripts/measure_s0_decay.py) scored one 80-token TRAIN reference (`train-prefix-sums`). It cannot isolate a KV-cache effect or establish held-out accuracy.
+- **Frozen controls.** With caps of 24 turns and 1,024 output tokens per turn, frozen Dory passed **4/12** in `run-control` (4/6 Python, 0/6 Rust). It solved 4/5 retained tasks, 0/3 replacements and 0/4 harder tasks. Five of eight failures ended with `finish_reason=length`, motivating the 2,048-token budget. Rerun frozen at that budget before comparing adapters.
 
 ## 3. Benchmarks and training data
 
@@ -187,4 +197,4 @@ Pre-stage checkpoints and screened data. Count loading, backend validation, trai
 | 4 | `d_blood` | What does disjoint LoRA alone add? |
 | 5 | `s0+d_blood` | What does joint training add over each component, using the same state start as cell 3? |
 
-Reserve time to save metrics and adapters before the cutoff. If the minimum matrix is incomplete, report missing cells and withhold conclusions that require them. Only after all five cells finish, use remaining time for **stretch runs** of `O_blood` and the Director's Cut expanded-guide snapshot. Keep them exploratory. State compression and cross-family comparisons remain future work.
+Reserve time to save metrics and adapters before the cutoff. If the minimum matrix is incomplete, report missing cells and withhold conclusions that require them. Only after all five cells finish, use remaining time for **stretch runs** of `O_blood` and the expanded-guide snapshot. Keep them exploratory. State compression and cross-family comparisons remain future work.

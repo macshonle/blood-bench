@@ -10,6 +10,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from blood_bench.dory_server import load_safetensors_with_meta
+from blood_bench.dory_train import save_safetensors_f32
 from blood_bench.nemotron_hooks import TinyNemotronMamba2Model
 from blood_bench.nemotron_train import NemotronTrainConfig, train_nemotron_adapter
 
@@ -125,12 +126,43 @@ def test_nemotron_s0_snapshot_and_kl_training(tmp_path: Path) -> None:
     assert s0d_meta["teacher_cache_hit"] is True
     assert s0d_meta["adapter_kind"] == "bundle"
     assert s0d_meta["init_s0_sha256"] is not None
+    final, _ = load_safetensors_with_meta(tmp_path / "s0_d.safetensors")
+    sidecar = json.loads((tmp_path / "s0_d.meta.json").read_text())
+    norms = sidecar["s0_stats"]["per_site"]
+    drift = sidecar["s0_init_drift"]["per_site"]
+    assert norms.keys() == drift.keys() == raw.keys()
+    for key in raw:
+        initial = torch.frombuffer(bytearray(raw[key][1]), dtype=torch.float32).double()
+        trained = torch.frombuffer(bytearray(final[f"s0.{key}"][1]), dtype=torch.float32).double()
+        assert norms[key]["l2"] == pytest.approx(trained.norm().item())
+        assert drift[key]["rel_delta_l2"] == pytest.approx(((trained - initial).norm() / initial.norm()).item())
+        assert drift[key]["cos_vs_init"] == pytest.approx(torch.cosine_similarity(trained, initial, dim=0).item())
+    for section, metric in (("s0_stats", "l2"), ("s0_init_drift", "rel_delta_l2"), ("s0_init_drift", "cos_vs_init")):
+        stats = sidecar[section]
+        values = [row[metric] for row in stats["per_site"].values()]
+        assert stats["mean_" + metric] == pytest.approx(sum(values) / len(values))
+        assert stats["min_" + metric] == min(values)
+        assert stats["max_" + metric] == max(values)
 
     raw_od, _ = load_safetensors_with_meta(od_out)
     # Disjoint placement must not attach LoRA to Mamba layers 0, 2, or 5.
     lora_keys = [k for k in raw_od if k.startswith("lora.")]
     assert lora_keys
     assert not any(k.startswith(("lora.layers.0.", "lora.layers.2.", "lora.layers.5.")) for k in lora_keys)
+
+
+def test_nemotron_frozen_seed_rejects_matching_offset_tensors(tmp_path):
+    data = tmp_path / "train.jsonl"
+    _write_blood_distill(data)
+    offset = tmp_path / "offset.safetensors"
+    states = {k: torch.zeros(4, 8, 16) for k in ("m0", "m2", "m5")}
+    save_safetensors_f32(offset, states, {"family": "nemotron_h_mamba2", "adapter_kind": "s_offset"})
+    cfg = NemotronTrainConfig(
+        arm="d", out_path=tmp_path / "out.safetensors", frozen_s0_path=offset, distill_path=data,
+    )
+    with pytest.raises(ValueError, match="--frozen-s0"):
+        train_nemotron_adapter(TinyNemotronMamba2Model.create(), _ByteTokenizer(), cfg)
+    assert not cfg.out_path.exists()
 
 
 def test_nemotron_opencode_sft_ce_and_non_train_refusal(tmp_path: Path) -> None:

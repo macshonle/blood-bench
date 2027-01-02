@@ -15,8 +15,12 @@ Supported Wave 2 arms:
 - `s0+o`: Joint `S0 + O`.
 - `d`: Standalone LoRA (`placement="disjoint"` targets Attention + MoE/MLP only;
   `placement="all"` adds Mamba-2 `in_proj`/`out_proj` for overlap ablations).
+- `s0+d`: Joint `S0` + layer-disjoint LoRA `D`.
 - `o+d`: Joint `O` + layer-disjoint LoRA `D`.
 - `s0+o+d`: Joint `S0 + O + D`.
+
+The `o`, `d` and `o+d` arms can condition the student on a frozen S0. The
+output records the seed checkpoint's path and hash and stores only trained tensors.
 
 Accepts both Blood distillation JSONL (`teacher_messages`/`student_messages`/
 `target_completion`, supporting top-k raw-logit KL or CE) and OpenCode SFT JSONL
@@ -56,7 +60,7 @@ from .nemotron_hooks import (
 from .nemotron_state import forward_logits as _forward_logits
 from .telemetry import RunTelemetryTracker
 from .supervision import encode_text, supervised_turns
-from .training_checks import Example, teacher_targets, window_size
+from .training_checks import Example, s0_training_stats, teacher_targets, validate_s0_options, window_size
 
 
 @dataclass(frozen=True)
@@ -85,6 +89,7 @@ class NemotronTrainConfig:
     lora_alpha: float = 16.0
     lora_placement: str = "disjoint"  # "disjoint" or "all"
     max_records: int = 0  # 0 = use all train records
+    frozen_s0_path: Path | None = None
 
 
 def _resolve_submodule(root: nn.Module, dotted: str) -> nn.Module:
@@ -308,10 +313,9 @@ def train_nemotron_adapter(
     cfg: NemotronTrainConfig,
 ) -> dict[str, Any]:
     """Train one Wave 2 Nemotron 3 Nano adapter arm and write `.safetensors` + `.meta.json`."""
+    validate_s0_options(cfg.arm, cfg.init_s0_path, cfg.frozen_s0_path, cfg.out_path)
     if cfg.grad_accum < 1:
         raise ValueError("grad_accum must be positive")
-    if cfg.init_s0_path is not None and "s0" not in cfg.arm.split("+"):
-        raise ValueError("--init-s0 requires an arm with trainable s0")
     if cfg.arm not in VALID_ARMS:
         raise ValueError(f"Unsupported arm {cfg.arm!r}; expected one of {VALID_ARMS}")
     if cfg.arm == "s0_snapshot":
@@ -343,6 +347,23 @@ def train_nemotron_adapter(
     if cfg.loss == "kl" and not all("teacher_messages" in r for r in records):
         raise ValueError("loss='kl' requires Blood distillation records with 'teacher_messages'; use --loss ce for OpenCode SFT JSONL")
 
+    parts = cfg.arm.split("+")
+    want_s0 = "s0" in parts
+    want_o = "o" in parts
+    want_d = "d" in parts
+    sites = discover_mamba2_sites(model)
+    if (want_s0 or want_o or cfg.frozen_s0_path is not None) and not sites:
+        raise ValueError("No supported Mamba-2 sites for state training")
+
+    # Keep fixed seeds outside the trainable adapter and the teacher forward.
+    frozen_s0 = None
+    frozen_meta = {}
+    if cfg.frozen_s0_path is not None:
+        frozen_s0, digest = load_s0_init_tensors(
+            cfg.frozen_s0_path, tuple(s.key for s in sites), sites[0].shape, device, option="--frozen-s0",
+        )
+        frozen_meta = {"frozen_s0_path": str(cfg.frozen_s0_path), "frozen_s0_sha256": digest}
+
     student_examples = []
     for rec in records:
         if "target_completion" in rec:
@@ -368,15 +389,8 @@ def train_nemotron_adapter(
         )
         teacher_precompute_s = round(time.perf_counter() - t0, 3)
 
-    parts = cfg.arm.split("+")
-    want_s0 = "s0" in parts
-    want_o = "o" in parts
-    want_d = "d" in parts
-
-    sites = discover_mamba2_sites(model)
-    if (want_s0 or want_o) and not sites:
-        raise ValueError("No supported Mamba-2 sites for state training")
     state_adapter: NemotronStateAdapter | None = None
+    init_tensors = None
     init_s0_sha256: str | None = None
     if want_s0 or want_o:
         state_adapter = NemotronStateAdapter(sites, use_s0=want_s0, use_o=want_o, device=device)
@@ -385,11 +399,14 @@ def train_nemotron_adapter(
                 cfg.init_s0_path,
                 tuple(s.key for s in sites),
                 sites[0].shape,
-                device,
+                torch.device("cpu"),
             )
             with torch.no_grad():
                 for k, v in init_tensors.items():
                     state_adapter.s0[k].copy_(v)
+
+    trainable_s0 = state_adapter.s0_dict if state_adapter is not None else None
+    student_s0 = trainable_s0 if want_s0 else frozen_s0
 
     lora_params: dict[str, tuple[nn.Parameter, nn.Parameter, float]] | None = None
     if want_d:
@@ -458,7 +475,7 @@ def train_nemotron_adapter(
                 logits = _forward_logits(
                     model,
                     full_ids,
-                    s0=state_adapter.s0_dict if state_adapter is not None else None,
+                    s0=student_s0,
                     s_offset=state_adapter.o_dict if state_adapter is not None else None,
                 )
                 pred_logits = logits[0, p_len - 1 : p_len - 1 + t_len, :].float()
@@ -552,6 +569,7 @@ def train_nemotron_adapter(
         "loss": cfg.loss,
         "seed": str(cfg.seed),
         "distill_sha256": distill_sha256,
+        **frozen_meta,
     }
     if init_s0_sha256 is not None:
         st_meta["init_s0_sha256"] = init_s0_sha256
@@ -563,6 +581,7 @@ def train_nemotron_adapter(
                 "lora_placement": cfg.lora_placement,
             }
         )
+    state_stats = s0_training_stats(trainable_s0, init_tensors) if trainable_s0 is not None else {}
     save_safetensors_f32(cfg.out_path, tensors_out, metadata=st_meta)
 
     s0_n = sum(p.numel() for p in state_adapter.s0.values()) if (state_adapter and want_s0) else 0
@@ -610,6 +629,8 @@ def train_nemotron_adapter(
         "teacher_cache_path": str(cfg.teacher_cache_path) if cfg.teacher_cache_path is not None else None,
         "init_s0_path": str(cfg.init_s0_path) if (want_s0 and cfg.init_s0_path is not None) else None,
         "init_s0_sha256": init_s0_sha256,
+        **frozen_meta,
+        **state_stats,
         "cuda_memory": cuda_mem,
         "epochs_log": epoch_metrics,
         "telemetry": telemetry,
@@ -625,6 +646,7 @@ def load_and_train_nemotron(
     device: str | None = None,
 ) -> dict[str, Any]:
     """Load HF `NemotronHForCausalLM` + tokenizer from `model_dir` and run `train_nemotron_adapter`."""
+    validate_s0_options(cfg.arm, cfg.init_s0_path, cfg.frozen_s0_path, cfg.out_path)
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-untyped]
 
     resolved = device or ("cuda" if torch.cuda.is_available() else "cpu")

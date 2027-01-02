@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 from .catalog import check_records_eval_overlap, check_train_eval_overlap, get_tasks, heldout_family_ids
@@ -26,12 +27,25 @@ from .runner import (
     preflight,
     verify_anti_rust_repairs,
 )
-from .schema import ContextMode, HarnessMode, Split, TaskFamily
+from .schema import ContextMode, HarnessMode, Split, TaskFamily, TaskRun
 from .telemetry import RunTelemetryTracker
 
 
 def _default_skill_path() -> Path:
     return Path("vendor/blood/SKILL.md")
+
+
+def _finish_reason_counts(runs: list[TaskRun]) -> dict[str, int]:
+    return dict(Counter(a.finish_reason or "unknown" for r in runs for a in r.attempts))
+
+
+def _add_s0_options(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--init-s0", type=Path, metavar="PATH", help="Warm-start trainable S0 from a checkpoint")
+    group.add_argument(
+        "--frozen-s0", type=Path, metavar="PATH",
+        help="Condition the student on fixed S0 while training d, o or o+d. Saves only the trained arm.",
+    )
 
 
 def _run_identity(tasks: list) -> dict:
@@ -288,12 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional .pt path to save/reuse precomputed teacher top-k logits across arms",
     )
-    p_tr.add_argument(
-        "--init-s0",
-        type=Path,
-        default=None,
-        help="Optional .safetensors checkpoint (e.g. s0_snapshot) to warm-start trainable S0",
-    )
+    _add_s0_options(p_tr)
     p_tr.add_argument("--loss", choices=["kl", "ce"], default="kl", help="Top-k raw-logit KL or hard-label CE")
     p_tr.add_argument("--student-mode", choices=["tiny_anchor", "no_anchor"], default="tiny_anchor")
     p_tr.add_argument("--passes", type=int, default=4, choices=[1, 2, 3, 4])
@@ -362,12 +371,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional .pt path to save/reuse precomputed teacher top-k logits across arms",
     )
-    p_ntr.add_argument(
-        "--init-s0",
-        type=Path,
-        default=None,
-        help="Optional .safetensors checkpoint (e.g. s0_snapshot) to warm-start trainable S0",
-    )
+    _add_s0_options(p_ntr)
     p_ntr.add_argument("--loss", choices=["kl", "ce"], default="kl")
     p_ntr.add_argument("--student-mode", choices=["tiny_anchor", "no_anchor"], default="tiny_anchor")
     p_ntr.add_argument("--epochs", type=int, default=4)
@@ -389,6 +393,14 @@ def main(argv: list[str] | None = None) -> int:
     p_ntr.add_argument("--device", default=None)
 
     args = parser.parse_args(argv)
+
+    if args.command in ("train-dory", "train-nemotron"):
+        from .training_checks import validate_s0_options
+
+        try:
+            validate_s0_options(args.arm, args.init_s0, args.frozen_s0, args.out)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if args.command == "preflight":
         out = preflight(args.blood_cmd)
@@ -688,11 +700,6 @@ def main(argv: list[str] | None = None) -> int:
         total_completion_tokens = sum(a.completion_tokens for r in runs for a in r.attempts)
         total_model_wall_ms = sum(a.wall_ms for r in runs for a in r.attempts)
         total_grade_wall_ms = sum(a.grade.wall_ms for r in runs for a in r.attempts)
-        finish_reasons: dict[str, int] = {}
-        for r in runs:
-            for a in r.attempts:
-                fr = a.finish_reason or "unknown"
-                finish_reasons[fr] = finish_reasons.get(fr, 0) + 1
         first_grades = [r.attempts[0].grade for r in runs if r.attempts]
         final_grades = [r.attempts[-1].grade for r in runs if r.attempts]
         failure_stages: dict[str, int] = {}
@@ -786,7 +793,7 @@ def main(argv: list[str] | None = None) -> int:
             "shadow_regimes_at_1": _shadow_counts(first_atts) if harness is HarnessMode.DIRECT else None,
             "shadow_regimes_final": _shadow_counts(final_atts),
             "failure_stages": failure_stages,
-            "finish_reasons": finish_reasons,
+            "finish_reasons": _finish_reason_counts(runs),
             "total_prompt_tokens": total_prompt_tokens,
             "total_completion_tokens": total_completion_tokens,
             "total_tokens": total_prompt_tokens + total_completion_tokens,
@@ -918,6 +925,7 @@ def main(argv: list[str] | None = None) -> int:
                 "tool_turns": r.tool_turns,
                 "edit_calls": r.edit_calls,
                 "edit_successes": r.edit_successes,
+                "finish_reasons": [a.finish_reason for a in r.attempts if a.finish_reason],
                 "prompt_tokens": sum(a.prompt_tokens for a in r.attempts),
                 "completion_tokens": sum(a.completion_tokens for a in r.attempts),
                 "model_wall_ms": sum(a.wall_ms for a in r.attempts),
@@ -940,6 +948,7 @@ def main(argv: list[str] | None = None) -> int:
             "edit_calls": total_edits,
             "edit_successes": ok_edits,
             "edit_success_rate": (ok_edits / total_edits) if total_edits > 0 else None,
+            "finish_reasons": _finish_reason_counts(runs),
             "avg_tool_turns": (sum(r.tool_turns for r in runs) / len(runs)) if runs else 0.0,
             "total_prompt_tokens": total_prompt_tokens,
             "total_completion_tokens": total_completion_tokens,
@@ -1186,6 +1195,7 @@ def main(argv: list[str] | None = None) -> int:
             skill_path=args.skill_path,
             teacher_cache_path=args.teacher_cache,
             init_s0_path=args.init_s0,
+            frozen_s0_path=args.frozen_s0,
             loss=args.loss,
             student_mode=args.student_mode,
             passes=args.passes,
@@ -1267,6 +1277,7 @@ def main(argv: list[str] | None = None) -> int:
             skill_path=args.skill_path,
             teacher_cache_path=args.teacher_cache,
             init_s0_path=args.init_s0,
+            frozen_s0_path=args.frozen_s0,
             loss=args.loss,
             student_mode=args.student_mode,
             epochs=args.epochs,

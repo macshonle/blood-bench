@@ -7,7 +7,27 @@ from unittest.mock import patch
 import pytest
 
 from blood_bench import cli
+from blood_bench.opencode import ModelTurn
 from blood_bench.schema import GradeResult
+
+
+def test_control_summary_counts_finish_reasons(tmp_path, monkeypatch):
+    tasks = cli.get_control_tasks("python")[:4]
+    reasons = ["stop", "length", "", "stop"]
+    turns = iter(ModelTurn("", [], finish_reason=reason) for reason in reasons)
+    monkeypatch.setattr(cli, "get_control_tasks", lambda lang: tasks)
+    monkeypatch.setattr(cli, "chat_complete_tools", lambda **kwargs: next(turns))
+    monkeypatch.setattr("blood_bench.telemetry.probe_server_health", lambda *_: None)
+    monkeypatch.setattr("blood_bench.control_tasks._grade_control_files",
+                        lambda t, *a, **kw: GradeResult(t.id, True, True, None, "", 1))
+    out = tmp_path / "control.jsonl"
+    assert cli.main(["run-control", "--model", "fixture", "--base-url", "https://unused.invalid",
+                     "--out", str(out)]) == 0
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    rows = list(map(json.loads, out.read_text().splitlines()))
+    assert [a["finish_reason"] for r in rows for a in r["attempts"]] == reasons
+    assert summary["finish_reasons"] == {"stop": 2, "length": 1, "unknown": 1}
+    assert [r["finish_reasons"] for r in summary["per_task"]] == [["stop"], ["length"], [], ["stop"]]
 
 
 @pytest.mark.parametrize("model,limit,temp", [("gpt-6-fixture", 4096, None), ("local", 128, 0.25)])
@@ -38,6 +58,7 @@ def test_confirm_metadata_and_criteria(tmp_path, monkeypatch, model, limit, temp
     assert set(summary["family_ids"]) == {r["task_id"] for r in rows}
     assert summary["total_tokens"] == summary["total_prompt_tokens"] + summary["total_completion_tokens"]
     assert len(rows) == len(requests) == summary["total"] == 8
+    assert summary["finish_reasons"] == {"stop": 8}
     assert summary["pass_total"] == sum(row["passed"] for row in rows)
     assert summary["criteria_at_1"] is None
     for row, req in zip(rows, requests, strict=True):

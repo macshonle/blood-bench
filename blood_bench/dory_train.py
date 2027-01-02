@@ -10,8 +10,12 @@ Laptop GPU (and scales cleanly to 96 GB RTX PRO 6000):
 - `s0+o`: Joint `S0 + O` (4.32M FP32 params / 16.5 MiB).
 - `d`: Standalone LoRA (`placement="disjoint"` targets MLP + full-attention
   projections only; `placement="all"` adds GDP projections for interference ablations).
+- `s0+d`: Joint `S0` + layer-disjoint LoRA `D`.
 - `o+d`: Joint `O` + layer-disjoint LoRA `D`.
 - `s0+o+d`: Joint `S0 + O + D`.
+
+The `o`, `d` and `o+d` arms can condition the student on a frozen S0. The
+output records the seed checkpoint's path and hash and stores only trained tensors.
 
 Supports both top-k raw-logit KL distillation (`loss="kl"`, precomputing teacher
 top-k logits once in CPU RAM under `torch.inference_mode()`) and hard-label
@@ -45,7 +49,7 @@ from .dory_torch import (
 )
 from .telemetry import RunTelemetryTracker
 from .supervision import encode_text, supervised_turns
-from .training_checks import Example, teacher_targets, window_size
+from .training_checks import Example, s0_training_stats, teacher_targets, validate_s0_options, window_size
 
 VALID_ARMS: tuple[str, ...] = ("s0_snapshot", "s0", "o", "s0+o", "d", "s0+d", "o+d", "s0+o+d")
 
@@ -80,6 +84,7 @@ class DoryTrainConfig:
     snapshot_loop: str = "last"  # "last", "mean", or "first"
     grad_checkpoint: bool = True
     max_records: int = 0  # 0 = use all train records
+    frozen_s0_path: Path | None = None
 
 
 def save_safetensors_f32(
@@ -112,34 +117,38 @@ def load_s0_init_tensors(
     expected_keys: tuple[str, ...],
     expected_shape: tuple[int, int, int],
     device: torch.device,
+    *,
+    option: str = "--init-s0",
 ) -> tuple[dict[str, torch.Tensor], str]:
-    """Load FP32 `S0` warm-start tensors from a standalone `s0` or `bundle` safetensors file."""
+    """Load FP32 S0 tensors from a standalone s0 or bundle safetensors file."""
     import numpy as np
 
     if not path.is_file():
-        raise FileNotFoundError(f"Missing --init-s0 checkpoint: {path}")
+        raise FileNotFoundError(f"Missing {option} checkpoint: {path}")
     raw_map, meta = load_safetensors_with_meta(path)
     kind = meta.get("adapter_kind")
     if kind not in ("s0", "bundle"):
-        raise ValueError(f"--init-s0 requires s0, found {kind!r} in {path}")
+        raise ValueError(f"{option} requires s0, found {kind!r} in {path}")
     family = "nemotron_h_mamba2" if expected_keys[0].startswith("m") else "dory2"
     if meta.get("family", family) != family:
-        raise ValueError(f"--init-s0 model family mismatch for {path}")
+        raise ValueError(f"{option} model family mismatch for {path}")
     found = {k.removeprefix("s0.") for k in raw_map if k.startswith("s0.") or kind == "s0"}
     if found != set(expected_keys):
-        raise ValueError(f"--init-s0 missing or unexpected site keys in {path}")
+        raise ValueError(f"{option} missing or unexpected site keys in {path}")
     out: dict[str, torch.Tensor] = {}
     for key in expected_keys:
         raw_key = f"s0.{key}" if (kind == "bundle" or f"s0.{key}" in raw_map) else key
         if raw_key not in raw_map:
-            raise ValueError(f"Warm-start S0 checkpoint {path} missing site key {raw_key!r}")
+            raise ValueError(f"{option} checkpoint {path} missing site key {raw_key!r}")
         shape, buf = raw_map[raw_key]
         if tuple(shape) != expected_shape:
             raise ValueError(
-                f"Warm-start S0 shape mismatch for {raw_key!r} in {path}: "
+                f"{option} shape mismatch for {raw_key!r} in {path}: "
                 f"got {tuple(shape)}, expected {expected_shape}"
             )
         arr = torch.from_numpy(np.frombuffer(buf, dtype=np.float32).reshape(shape).copy())
+        if not torch.isfinite(arr).all():
+            raise ValueError(f"{option} non-finite S0 at {raw_key!r} in {path}")
         out[key] = arr.to(device=device, dtype=torch.float32)
     return out, hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -352,10 +361,9 @@ def train_dory_adapter(
     cfg: DoryTrainConfig,
 ) -> dict[str, Any]:
     """Train one Wave 1 Dory 2.0 adapter arm and write `.safetensors` + `.meta.json`."""
+    validate_s0_options(cfg.arm, cfg.init_s0_path, cfg.frozen_s0_path, cfg.out_path)
     if cfg.grad_accum < 1:
         raise ValueError("grad_accum must be positive")
-    if cfg.init_s0_path is not None and "s0" not in cfg.arm.split("+"):
-        raise ValueError("--init-s0 requires an arm with trainable s0")
     if cfg.arm not in VALID_ARMS:
         raise ValueError(f"Unsupported arm {cfg.arm!r}; expected one of {VALID_ARMS}")
     if cfg.arm == "s0_snapshot":
@@ -392,6 +400,16 @@ def train_dory_adapter(
             "loss='kl' requires Blood distillation records with 'teacher_messages'; "
             "use --loss ce for OpenCode SFT JSONL"
         )
+
+    keys = tuple(f"p{site}" for site in DORY_GDP_SITES)
+    shape = (model.cfg.linear_num_value_heads, model.cfg.linear_value_head_dim, model.cfg.linear_key_head_dim)
+    frozen_s0 = None
+    frozen_meta = {}
+    if cfg.frozen_s0_path is not None:
+        frozen_s0, digest = load_s0_init_tensors(
+            cfg.frozen_s0_path, keys, shape, device, option="--frozen-s0",
+        )
+        frozen_meta = {"frozen_s0_path": str(cfg.frozen_s0_path), "frozen_s0_sha256": digest}
 
     # Encode student sequences upfront (supports both Blood distill records and OpenCode SFT `messages`).
     student_examples: list[tuple[list[int], list[int]]] = []
@@ -434,35 +452,25 @@ def train_dory_adapter(
     want_o = "o" in cfg.arm.split("+")
     want_d = "d" in cfg.arm.split("+")
 
-    hv = model.cfg.linear_num_value_heads
-    dv = model.cfg.linear_value_head_dim
-    dk = model.cfg.linear_key_head_dim
-
     gen = torch.Generator(device="cpu").manual_seed(cfg.seed)
     s0_params: dict[str, nn.Parameter] | None = None
     o_params: dict[str, nn.Parameter] | None = None
     lora_params: dict[str, tuple[nn.Parameter, nn.Parameter, float]] | None = None
+    init_tensors = None
     init_s0_sha256: str | None = None
 
     if want_s0:
         if cfg.init_s0_path is not None:
             init_tensors, init_s0_sha256 = load_s0_init_tensors(
-                cfg.init_s0_path,
-                tuple(f"p{site}" for site in DORY_GDP_SITES),
-                (hv, dv, dk),
-                device,
+                cfg.init_s0_path, keys, shape, torch.device("cpu"),
             )
-            s0_params = {k: nn.Parameter(v) for k, v in init_tensors.items()}
+            # Keep the checkpoint independent of optimizer updates, including on CPU.
+            s0_params = {k: nn.Parameter(v.to(device=device, copy=True)) for k, v in init_tensors.items()}
         else:
-            s0_params = {
-                f"p{site}": nn.Parameter(torch.zeros((hv, dv, dk), device=device, dtype=torch.float32))
-                for site in DORY_GDP_SITES
-            }
+            s0_params = {k: nn.Parameter(torch.zeros(shape, device=device, dtype=torch.float32)) for k in keys}
+    student_s0 = s0_params if want_s0 else frozen_s0
     if want_o:
-        o_params = {
-            f"p{site}": nn.Parameter(torch.zeros((hv, dv, dk), device=device, dtype=torch.float32))
-            for site in DORY_GDP_SITES
-        }
+        o_params = {k: nn.Parameter(torch.zeros(shape, device=device, dtype=torch.float32)) for k in keys}
     if want_d:
         targets = iter_lora_targets(model.cfg, placement=cfg.lora_placement, scope=cfg.lora_scope)
         scale = float(cfg.lora_alpha) / float(cfg.lora_rank)
@@ -529,7 +537,7 @@ def train_dory_adapter(
             logits = model(
                 full_ids,
                 passes=cfg.passes,
-                s0=s0_params,
+                s0=student_s0,
                 s_offset=o_params,
                 lora=lora_params,
                 grad_checkpoint=cfg.grad_checkpoint,
@@ -621,6 +629,7 @@ def train_dory_adapter(
         "passes": str(cfg.passes),
         "seed": str(cfg.seed),
         "distill_sha256": distill_sha256,
+        **frozen_meta,
     }
     if init_s0_sha256 is not None:
         st_meta["init_s0_sha256"] = init_s0_sha256
@@ -633,6 +642,7 @@ def train_dory_adapter(
                 "lora_scope": cfg.lora_scope,
             }
         )
+    state_stats = s0_training_stats(s0_params, init_tensors) if s0_params is not None else {}
     save_safetensors_f32(cfg.out_path, tensors_out, metadata=st_meta)
 
     s0_n = sum(p.numel() for p in s0_params.values()) if s0_params else 0
@@ -680,6 +690,8 @@ def train_dory_adapter(
         "teacher_cache_path": str(cfg.teacher_cache_path) if cfg.teacher_cache_path is not None else None,
         "init_s0_path": str(cfg.init_s0_path) if (want_s0 and cfg.init_s0_path is not None) else None,
         "init_s0_sha256": init_s0_sha256,
+        **frozen_meta,
+        **state_stats,
         "fla_chunk_gdr": fla_chunk_gdr_available(),
         "cuda_memory": cuda_mem,
         "epochs_log": epoch_metrics,
@@ -696,6 +708,7 @@ def load_and_train_dory(
     device: str | None = None,
 ) -> dict[str, Any]:
     """Load Dory 2.0 weights + tokenizer from `model_dir` and run `train_dory_adapter`."""
+    validate_s0_options(cfg.arm, cfg.init_s0_path, cfg.frozen_s0_path, cfg.out_path)
     resolved = device or ("cuda" if torch.cuda.is_available() else "cpu")
     dev = torch.device(resolved)
     dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32

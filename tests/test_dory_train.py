@@ -132,6 +132,7 @@ def test_dory_train_all_wave1_arms_and_combined_serving(tmp_path: Path) -> None:
         ),
     )
     assert snap_meta["total_trainable_params"] == 0
+    assert "s0_stats" not in snap_meta
     assert snap_meta["s0_params"] == len(DORY_GDP_SITES) * 4 * 4 * 4
     snap_tensors, _ = load_safetensors_with_meta(snap_path)
     assert set(snap_tensors.keys()) == {f"p{s}" for s in DORY_GDP_SITES}
@@ -169,6 +170,8 @@ def test_dory_train_all_wave1_arms_and_combined_serving(tmp_path: Path) -> None:
         assert out_p.is_file()
         assert out_p.with_suffix(".meta.json").is_file()
         assert meta["total_trainable_params"] > 0
+        assert ("s0_stats" in meta) == ("s0" in arm.split("+"))
+        assert "s0_init_drift" not in meta
 
     # Frozen base weights must never be modified by adapter training.
     assert torch.equal(base_embed_before, model.embed_tokens.weight)
@@ -209,6 +212,7 @@ def test_dory_train_all_wave1_arms_and_combined_serving(tmp_path: Path) -> None:
 
 def test_dory_logits_start_and_teacher_cache_and_opencode_sft(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
+    from blood_bench.dory_server import load_safetensors_with_meta
     from blood_bench.dory_torch import DoryTorchModel
     from blood_bench.dory_train import DoryTrainConfig, train_dory_adapter
 
@@ -264,6 +268,19 @@ def test_dory_logits_start_and_teacher_cache_and_opencode_sft(tmp_path: Path) ->
     assert meta2["teacher_cache_hit"] is True
     assert meta2["adapter_kind"] == "bundle"
     assert meta2["init_s0_sha256"] is not None
+    initial, _ = load_safetensors_with_meta(tmp_path / "s0.safetensors")
+    trained, _ = load_safetensors_with_meta(tmp_path / "s0_d.safetensors")
+    sidecar = json.loads((tmp_path / "s0_d.meta.json").read_text())
+    norms = sidecar["s0_stats"]["per_site"]
+    drift = sidecar["s0_init_drift"]["per_site"]
+    assert norms.keys() == drift.keys() == initial.keys()
+    assert sidecar["s0_init_drift"]["mean_rel_delta_l2"] > 0
+    for key in initial:
+        start = torch.frombuffer(bytearray(initial[key][1]), dtype=torch.float32).double()
+        end = torch.frombuffer(bytearray(trained[f"s0.{key}"][1]), dtype=torch.float32).double()
+        assert norms[key]["l2"] == pytest.approx(end.norm().item())
+        assert drift[key]["rel_delta_l2"] == pytest.approx(((end - start).norm() / start.norm()).item())
+        assert drift[key]["cos_vs_init"] == pytest.approx(torch.cosine_similarity(end, start, dim=0).item())
 
     # Mismatched top_k must fail fast instead of silently loading stale logits.
     with pytest.raises(ValueError, match="metadata mismatch"):
