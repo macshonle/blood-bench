@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import torch
+import torch.utils.checkpoint
 from torch import nn
 from torch.nn import functional as F
 
@@ -302,15 +303,15 @@ class _GDP(nn.Module):
 
         conv = F.silu(self.conv1d(conv_in.transpose(1, 2)).transpose(1, 2))
         v, k, q = conv.split((m * hv * dv, m * hk * dk, hk * dk), dim=-1)
-        v = v.reshape(batch, length, m, hv, dv).float()
+        v = v.reshape(batch, length, m, hv, dv)
         k = k.reshape(batch, length, m, hk, dk)
         q = q.reshape(batch, length, hk, dk)
 
         # Match MLX normalize_qk rounding: unit-norm k, query scaled by dk^-0.5.
         k = _rms(k.float(), 1e-6 / dk).to(x.dtype) * (dk**-0.5)
         q = _rms(q.float(), 1e-6 / dk).to(x.dtype) / dk
-        q_exp = q.repeat_interleave(hv // hk, dim=-2).float()
-        k_exp = k.repeat_interleave(hv // hk, dim=-2).float()
+        q_exp = q.repeat_interleave(hv // hk, dim=-2)
+        k_exp = k.repeat_interleave(hv // hk, dim=-2)
 
         interval = F.softplus(self.a_proj(x).float() + self.dt_bias.float())
         log_decay = -self.A_log.float().exp() * interval
@@ -338,6 +339,13 @@ class _GDP(nn.Module):
             else None
         )
 
+        if fla_fn is None:
+            v, k_exp, q_exp = v.float(), k_exp.float(), q_exp.float()
+
+        # Sum gradients from the kernel and offset readout in FP32 before
+        # rounding back to the projection dtype, as in the unfused recurrence.
+        q_readout = q_exp.float() if s_offset is not None and q_exp.requires_grad else q_exp
+
         if length == 1:
             decay = torch.exp(log_decay)
             state = state * decay[:, 0, :, None, None]
@@ -351,9 +359,9 @@ class _GDP(nn.Module):
             # decay is applied only on step 0 of each token (log_decay <= 0, 0 on steps 1..m-1),
             # and query readout is taken after the final Householder step (index m - 1).
             q_virt = x.new_zeros((batch, length, m, hv, dk))
-            q_virt[:, :, m - 1] = q_exp.to(x.dtype)
+            q_virt[:, :, m - 1] = q_readout
             q_fla = q_virt.reshape(batch, length * m, hv, dk).contiguous()
-            k_fla = k_exp.to(x.dtype).reshape(batch, length * m, hv, dk).contiguous()
+            k_fla = k_exp.reshape(batch, length * m, hv, dk).contiguous()
             v_fla = v.to(x.dtype).reshape(batch, length * m, hv, dv).contiguous()
             g_virt = torch.zeros((batch, length, m, hv), device=x.device, dtype=torch.float32)
             g_virt[:, :, 0] = log_decay
@@ -391,7 +399,7 @@ class _GDP(nn.Module):
 
         if s_offset is not None:
             # Non-decaying readout offset: [hv, dv, dk] contracted with expanded query [B, T, hv, dk].
-            out_f = out_f + torch.einsum("bthk,hdk->bthd", q_exp, s_offset.float())
+            out_f = out_f + torch.einsum("bthk,hdk->bthd", q_readout.float(), s_offset.float())
 
         out = out_f.flatten(2).to(x.dtype)
         z_out = _apply_linear(self.z_proj, x, lora, f"{p}.z_proj")
@@ -417,6 +425,23 @@ class _Attention(nn.Module):
         self.v_proj = nn.Linear(w, d * self.nkv, bias=False)
         self.o_proj = nn.Linear(d * self.nh, w, bias=False)
 
+    def _sdpa(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        if self.groups > 1:
+            try:
+                return F.scaled_dot_product_attention(q, k, v, enable_gqa=True, **kwargs)
+            except TypeError as exc:
+                # Older builds lack the keyword. Propagate unrelated errors.
+                if "enable_gqa" not in str(exc):
+                    raise
+            except RuntimeError as exc:
+                message = str(exc).lower()
+                unsupported = "gqa" in message and ("support" in message or "implemented" in message)
+                if not unsupported and "no available kernel" not in message and "no viable backend" not in message:
+                    raise
+            k = k.repeat_interleave(self.groups, dim=1)
+            v = v.repeat_interleave(self.groups, dim=1)
+        return F.scaled_dot_product_attention(q, k, v, **kwargs)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -430,20 +455,18 @@ class _Attention(nn.Module):
         v = _apply_linear(self.v_proj, x, lora, f"{p}.v_proj").reshape(batch, length, self.nkv, self.d).transpose(1, 2)
         if cache is not None:
             k, v = cache.update(k, v)
-        k_rep = k.repeat_interleave(self.groups, dim=1)
-        v_rep = v.repeat_interleave(self.groups, dim=1)
-        total_len = k_rep.shape[2]
+        total_len = k.shape[2]
         if length == 1:
-            y = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=False)
+            y = self._sdpa(q, k, v, is_causal=False)
         elif total_len == length:
-            y = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=True)
+            y = self._sdpa(q, k, v, is_causal=True)
         else:
             # Chunked prefill with existing prefix: causal mask offset by past length.
             past = total_len - length
             q_pos = torch.arange(past, total_len, device=x.device)[:, None]
             k_pos = torch.arange(total_len, device=x.device)[None, :]
             mask = k_pos <= q_pos
-            y = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=mask)
+            y = self._sdpa(q, k, v, attn_mask=mask)
         return _apply_linear(self.o_proj, y.transpose(1, 2).reshape(batch, length, -1), lora, f"{p}.o_proj")
 
 
@@ -599,6 +622,34 @@ class DoryTorchModel(nn.Module):
             raise ValueError(f"loops must be 1..{self.cfg.loop_conditioning_max_loops}, got {k}")
         self.n_loops = int(k)
 
+    def frozen_prefix_layers(
+        self, lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None = None,
+    ) -> int:
+        """S0 and O enter in the recurrent block. LoRA can enter earlier."""
+        stop = self.cfg.n_input_layers
+        for key in lora or ():
+            # Use actual targets: disjoint placement skips GDP layers.
+            stop = min(stop, int(key.split(".", 2)[1]))
+        if not torch.is_grad_enabled():
+            return stop
+        # Preserve gradients for callers training any of the base weights.
+        if self.embed_tokens.weight.requires_grad:
+            return 0
+        for idx in range(stop):
+            if any(p.requires_grad for p in self.layers[idx].parameters()):
+                return idx
+        return stop
+
+    @torch.no_grad()
+    def encode_prelude(self, input_ids: torch.Tensor, num_layers: int) -> torch.Tensor:
+        """Encode the embedding and the first num_layers unadapted prelude layers."""
+        if not 0 <= num_layers <= self.cfg.n_input_layers:
+            raise ValueError("num_layers must be within the prelude")
+        h = self.embed_tokens(input_ids)
+        for idx in range(num_layers):
+            h = self.layers[idx](h)
+        return h
+
     def make_cache(self, s0: dict[str, torch.Tensor] | None = None) -> DoryCache:
         """Allocate per-(site, loop) caches, optionally seeded with `S0` states."""
         lo = self.cfg.n_input_layers
@@ -631,6 +682,8 @@ class DoryTorchModel(nn.Module):
         lora: dict[str, tuple[torch.Tensor, torch.Tensor, float]] | None = None,
         grad_checkpoint: bool = False,
         logits_start: int | None = None,
+        prelude_hidden: torch.Tensor | None = None,
+        prelude_layer_count: int = 0,
     ) -> torch.Tensor:
         k = self.n_loops if passes is None else int(passes)
         if cache is not None and cache.loops != k:
@@ -639,6 +692,14 @@ class DoryTorchModel(nn.Module):
         lo = self.cfg.n_input_layers
         hi = lo + self.cfg.n_recurrent_layers
         use_ckpt = grad_checkpoint and cache is None and torch.is_grad_enabled()
+        if not 0 <= prelude_layer_count <= lo:
+            raise ValueError("prelude_layer_count must be within the prelude")
+        if prelude_hidden is None and prelude_layer_count:
+            raise ValueError("Skipping prelude layers requires prelude_hidden")
+        # Incremental calls must update every layer's KV or GDP cache.
+        frozen = 0
+        if prelude_hidden is not None or (cache is None and torch.is_grad_enabled()):
+            frozen = self.frozen_prefix_layers(lora)
 
         def run_layer(idx: int, x: torch.Tensor, cond: torch.Tensor | None, loop_idx: int) -> torch.Tensor:
             layer = self.layers[idx]
@@ -658,9 +719,27 @@ class DoryTorchModel(nn.Module):
                 )
             return layer(x, cond=cond, cache=slot, s0=init_s0, s_offset=off, lora=lora)
 
-        h = self.embed_tokens(input_ids)
-        for idx in range(lo):
-            h = run_layer(idx, h, None, 0)
+        if prelude_hidden is None:
+            h = self.embed_tokens(input_ids)
+        else:
+            if cache is not None:
+                raise ValueError("prelude_hidden cannot be used with an incremental cache")
+            if prelude_layer_count > frozen:
+                raise ValueError("prelude_hidden would skip a trainable layer")
+            if prelude_hidden.shape != (*input_ids.shape, self.cfg.hidden_size):
+                raise ValueError("prelude_hidden shape does not match input_ids and hidden_size")
+            if prelude_hidden.device != self.device or prelude_hidden.dtype != self.embed_tokens.weight.dtype:
+                raise ValueError("prelude_hidden must match the model device and dtype")
+            h = prelude_hidden
+            # An inference tensor cannot be saved for backward by a trainable layer.
+            if torch.is_grad_enabled() and h.is_inference():
+                h = h.clone()
+        for idx in range(prelude_layer_count, lo):
+            if idx < frozen and not h.requires_grad:
+                with torch.no_grad():
+                    h = self.layers[idx](h)
+            else:
+                h = run_layer(idx, h, None, 0)
 
         anchor = h
         state = h

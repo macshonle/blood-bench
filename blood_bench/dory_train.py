@@ -62,6 +62,7 @@ from .training_checks import (
 )
 
 VALID_ARMS: tuple[str, ...] = ("s0_snapshot", "s0", "o", "s0+o", "d", "s0+d", "o+d", "s0+o+d")
+_PRELUDE_CACHE_LIMIT_BYTES = 2 * 1024**3
 
 
 @dataclass(frozen=True)
@@ -225,6 +226,27 @@ def _encode_example(
     return prompt_ids, target_ids
 
 
+def _precompute_student_prelude(
+    model: DoryTorchModel, examples: list[Example], num_layers: int,
+) -> list[torch.Tensor] | None:
+    """Cache the complete frozen student prefix for each unpadded training sequence."""
+    if not num_layers:
+        return None
+    tokens = sum(len(prompt) + len(target) for prompt, target in examples)
+    total_bytes = tokens * model.cfg.hidden_size * model.embed_tokens.weight.element_size()
+    if total_bytes > _PRELUDE_CACHE_LIMIT_BYTES:
+        return None
+
+    cached = []
+    for prompt, target in examples:
+        with torch.inference_mode():
+            ids = torch.tensor([prompt + target], device=model.device, dtype=torch.long)
+            hidden = model.encode_prelude(ids, num_layers)
+        # Copy outside inference mode so autograd can save this input, even on CPU.
+        cached.append(hidden.to("cpu", copy=True))
+    return cached
+
+
 def _teacher_prefix_length(examples: list[Example]) -> int:
     """Reserve each last prompt token for the first target prediction."""
     if len(examples) < 2:
@@ -240,10 +262,15 @@ def _teacher_prefix_length(examples: list[Example]) -> int:
     return length if length >= 64 else 0
 
 
-def _clone_teacher_cache(cache: DoryCache, device: torch.device) -> DoryCache:
+def _clone_teacher_cache(cache: DoryCache, device: torch.device, pin_memory: bool = False) -> DoryCache:
     """Copy every populated loop slot, including only the live convolution tail."""
+    pin = pin_memory and device.type == "cpu" and torch.cuda.is_available()
+
     def copy_tensor(tensor: torch.Tensor | None) -> torch.Tensor:
         assert tensor is not None
+        if pin:
+            # Offload directly into pinned storage. Finish the copy before reusing the host cache.
+            return torch.empty_like(tensor, device=device, pin_memory=True).copy_(tensor)
         return tensor.to(device=device, copy=True, non_blocking=device.type == "cuda")
 
     slots: dict[tuple[int, int], _GDPCache | _KVCache] = {}
@@ -294,7 +321,7 @@ def _precompute_teacher_topk(
             prefill(examples[0][0][:common_len], base)
             if device.type == "cuda":
                 # Two 40k-token attention caches would compete with the frozen weights.
-                base = _clone_teacher_cache(base, torch.device("cpu"))
+                base = _clone_teacher_cache(base, torch.device("cpu"), pin_memory=True)
 
         for t_prompt, t_target in examples:
             cache = model.make_cache() if base is None else _clone_teacher_cache(base, device)
@@ -542,6 +569,9 @@ def train_dory_adapter(
                 scale,
             )
 
+    frozen_prefix_layers = model.frozen_prefix_layers(lora_params)
+    prelude_cache = _precompute_student_prelude(model, student_examples, frozen_prefix_layers)
+
     param_groups: list[dict[str, Any]] = []
     state_list: list[nn.Parameter] = []
     if s0_params:
@@ -591,6 +621,9 @@ def train_dory_adapter(
             p_len = len(s_prompt)
             t_len = len(s_target)
 
+            prelude_hidden = None
+            if prelude_cache is not None:
+                prelude_hidden = prelude_cache[rec_idx].to(device, non_blocking=device.type == "cuda")
             logits = model(
                 full_ids,
                 passes=cfg.passes,
@@ -599,6 +632,8 @@ def train_dory_adapter(
                 lora=lora_params,
                 grad_checkpoint=cfg.grad_checkpoint,
                 logits_start=p_len - 1,
+                prelude_hidden=prelude_hidden,
+                prelude_layer_count=frozen_prefix_layers if prelude_hidden is not None else 0,
             )
             pred_logits = logits[0, :t_len, :].float()
 
@@ -744,6 +779,8 @@ def train_dory_adapter(
         "total_trainable_params": total_n,
         "fp32_mib": round(total_n * 4 / (1024 * 1024), 3),
         "teacher_precompute_s": teacher_precompute_s,
+        "frozen_prefix_layers": frozen_prefix_layers,
+        "prelude_cache_bytes": sum(h.nbytes for h in prelude_cache) if prelude_cache is not None else 0,
         "teacher_cache_hit": teacher_cache_hit,
         **manual_meta,
         "teacher_cache_path": str(cfg.teacher_cache_path) if cfg.teacher_cache_path is not None else None,
