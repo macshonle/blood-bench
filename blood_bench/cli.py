@@ -386,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ntr.add_argument("--lora-rank", type=int, default=8)
     p_ntr.add_argument("--lora-alpha", type=float, default=16.0)
     p_ntr.add_argument("--lora-placement", choices=["disjoint", "all"], default="disjoint")
+    p_ntr.add_argument("--no-grad-checkpoint", action="store_true")
     p_ntr.add_argument("--max-records", type=int, default=0)
     p_ntr.add_argument("--device", default=None)
 
@@ -1296,6 +1297,7 @@ def main(argv: list[str] | None = None) -> int:
             lora_rank=args.lora_rank,
             lora_alpha=args.lora_alpha,
             lora_placement=args.lora_placement,
+            grad_checkpoint=not args.no_grad_checkpoint,
             max_records=args.max_records,
         )
         meta = load_and_train_nemotron(args.model_dir, ncfg, device=args.device)

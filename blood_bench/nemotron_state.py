@@ -203,7 +203,9 @@ def forward_logits(
                 s_offset[site.key] if s_offset is not None else None, cache,
             ))
     kwargs: dict[str, Any] = {}
-    tiny = isinstance(model, TinyNemotronMamba2Model)
+    tiny = isinstance(model, TinyNemotronMamba2Model) or isinstance(
+        getattr(model, "backbone", None), TinyNemotronMamba2Model
+    )
     if logits_to_keep is not None and not tiny:
         kwargs["logits_to_keep"] = logits_to_keep
     params = inspect.signature(model.forward).parameters

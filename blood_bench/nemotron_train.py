@@ -33,6 +33,7 @@ Hard-refuses any record where `split != "train"`.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -48,13 +49,17 @@ from torch.nn import functional as F
 
 from .dory_server import render_dory_chat
 from .dory_train import (
+    _TEACHER_CHUNK_SIZE,
     VALID_ARMS,
     _load_train_records,
     _student_messages_for_mode,
+    _teacher_prefix_groups,
+    _teacher_prefix_length,
     load_s0_init_tensors,
     save_safetensors_f32,
 )
 from .nemotron_hooks import (
+    NemotronHybridCache,
     NemotronStateAdapter,
     TinyNemotronMamba2Model,
     discover_mamba2_sites,
@@ -101,6 +106,7 @@ class NemotronTrainConfig:
     lora_rank: int = 8
     lora_alpha: float = 16.0
     lora_placement: str = "disjoint"  # "disjoint" or "all"
+    grad_checkpoint: bool = True
     max_records: int = 0  # 0 = use all train records
     frozen_s0_path: Path | None = None
     teacher_manual_path: Path | None = None
@@ -181,45 +187,173 @@ def _encode_messages_and_target(
     return prompt_ids, target_ids
 
 
+def _make_nemotron_teacher_cache(model: nn.Module) -> Any | None:
+    """Allocate a fresh hybrid cache for shared teacher-prefix prefill when supported."""
+    if isinstance(model, TinyNemotronMamba2Model):
+        return model.make_cache()
+    backbone = getattr(model, "backbone", None)
+    if isinstance(backbone, TinyNemotronMamba2Model):
+        return backbone.make_cache()
+    config = getattr(model, "config", None)
+    if config is None:
+        return None
+    try:
+        from transformers import DynamicCache
+    except ImportError:
+        return None
+    try:
+        cache = DynamicCache(config=config)
+    except TypeError:
+        return None
+    if hasattr(cache, "get_recurrent_state") or hasattr(cache, "ssm_states"):
+        return cache
+    return None
+
+
+def _clone_nemotron_cache(cache: Any, device: torch.device, pin_memory: bool = False) -> Any:
+    """Deep-clone every tensor inside a Nemotron hybrid cache onto `device`."""
+    pin = pin_memory and device.type == "cpu" and torch.cuda.is_available()
+
+    def copy_tensor(tensor: torch.Tensor) -> torch.Tensor:
+        if pin:
+            return torch.empty_like(tensor, device=device, pin_memory=True).copy_(tensor)
+        return tensor.to(device=device, copy=True, non_blocking=device.type == "cuda")
+
+    if isinstance(cache, NemotronHybridCache):
+        cloned = NemotronHybridCache(len(cache.ssm_states))
+        for attr in ("conv_states", "ssm_states", "key_cache", "value_cache"):
+            src_list = getattr(cache, attr)
+            setattr(cloned, attr, [copy_tensor(t) if t is not None else None for t in src_list])
+        return cloned
+
+    memo: dict[int, Any] = {}
+
+    def clone_obj(obj: Any) -> Any:
+        if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
+            return obj
+        if isinstance(obj, torch.Tensor):
+            return copy_tensor(obj)
+        if isinstance(obj, nn.Module):
+            return obj
+        cls_name = type(obj).__name__
+        if cls_name.endswith("Config"):
+            return obj
+        obj_id = id(obj)
+        if obj_id in memo:
+            return memo[obj_id]
+        if isinstance(obj, list):
+            out_list: list[Any] = []
+            memo[obj_id] = out_list
+            out_list.extend(clone_obj(v) for v in obj)
+            return out_list
+        if isinstance(obj, tuple):
+            out_tuple = tuple(clone_obj(v) for v in obj)
+            memo[obj_id] = out_tuple
+            return out_tuple
+        if isinstance(obj, dict):
+            out_dict: dict[Any, Any] = {}
+            memo[obj_id] = out_dict
+            for k, v in obj.items():
+                out_dict[k] = clone_obj(v)
+            return out_dict
+        slots = [
+            s
+            for cls in type(obj).__mro__
+            for s in (
+                (cls.__slots__,) if isinstance(getattr(cls, "__slots__", ()), str) else getattr(cls, "__slots__", ())
+            )
+            if s not in ("__dict__", "__weakref__")
+        ]
+        if hasattr(obj, "__dict__") or slots:
+            dup = copy.copy(obj)
+            memo[obj_id] = dup
+            if hasattr(obj, "__dict__"):
+                for k, v in list(vars(obj).items()):
+                    setattr(dup, k, clone_obj(v))
+            for s in slots:
+                if hasattr(obj, s):
+                    setattr(dup, s, clone_obj(getattr(obj, s)))
+            return dup
+        return obj
+
+    return clone_obj(cache)
+
+
 def _precompute_nemotron_teacher_topk(
     model: nn.Module,
     examples: list[Example],
     *,
     top_k: int,
-    chunk_size: int = 512,
+    chunk_size: int = _TEACHER_CHUNK_SIZE,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """Precompute frozen teacher top-k raw logits for every target token into CPU RAM."""
+    """Precompute frozen teacher top-k raw logits for every target token in CPU RAM.
+
+    Mirrors `dory_train._precompute_teacher_topk`: groups prompts by their first
+    reusable chunk, prefills each shared guide prefix once into a hybrid cache
+    (offloaded to pinned host RAM on CUDA), and reduces target logits in chunks.
+    """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
     device = next(model.parameters()).device
-    cached: list[tuple[torch.Tensor, torch.Tensor]] = []
+    is_tiny = isinstance(model, TinyNemotronMamba2Model) or isinstance(
+        getattr(model, "backbone", None), TinyNemotronMamba2Model
+    )
+    cached_targets: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def prefill_prompt(prompt: list[int], cache: Any) -> torch.Tensor:
+        logits = None
+        for i in range(0, len(prompt), chunk_size):
+            ids = torch.tensor([prompt[i : i + chunk_size]], dtype=torch.long, device=device)
+            logits = _forward_logits(model, ids, cache=cache, logits_to_keep=1)
+        assert logits is not None
+        return logits[0]
 
     with torch.inference_mode():
-        for t_prompt, t_target in examples:
-            if isinstance(model, TinyNemotronMamba2Model):
-                cache = model.make_cache()
-                logits = None
-                for i in range(0, len(t_prompt), chunk_size):
-                    ids = torch.tensor([t_prompt[i : i + chunk_size]], dtype=torch.long, device=device)
-                    logits = _forward_logits(model, ids, cache=cache)
-                assert logits is not None
-                last_prompt_logit = logits[:, -1:, :]
-                if len(t_target) > 1:
-                    parts = [last_prompt_logit]
-                    tgt_in = t_target[:-1]
-                    for i in range(0, len(tgt_in), chunk_size):
-                        ids = torch.tensor([tgt_in[i : i + chunk_size]], dtype=torch.long, device=device)
-                        parts.append(_forward_logits(model, ids, cache=cache))
-                    pred_logits = torch.cat(parts, dim=1)[0]
-                else:
-                    pred_logits = last_prompt_logit[0]
-            else:
-                # The final prompt position predicts target[0]. Skip the unused last target input.
-                ids = torch.tensor([t_prompt + t_target[:-1]], dtype=torch.long, device=device)
-                pred_logits = _forward_logits(model, ids, logits_to_keep=len(t_target))[0]
+        for group in _teacher_prefix_groups(examples, chunk_size):
+            common_len = _teacher_prefix_length([examples[idx] for idx in group])
+            common_len -= common_len % chunk_size
+            base = None
+            if common_len:
+                candidate = _make_nemotron_teacher_cache(model)
+                if candidate is not None:
+                    prefill_prompt(examples[group[0]][0][:common_len], candidate)
+                    base = (
+                        _clone_nemotron_cache(candidate, torch.device("cpu"), pin_memory=True)
+                        if device.type == "cuda"
+                        else candidate
+                    )
+                    if device.type == "cuda":
+                        del candidate
 
-            k_eff = min(int(top_k), int(pred_logits.shape[-1]))
-            top_vals, top_idx = torch.topk(pred_logits.float(), k=k_eff, dim=-1)
-            cached.append((top_idx.to(torch.int32).cpu(), top_vals.to(torch.bfloat16).cpu()))
-    return cached
+            for idx in group:
+                t_prompt, t_target = examples[idx]
+                short_unshared = base is None and not is_tiny and (len(t_prompt) + len(t_target) - 1 <= chunk_size)
+                cache = None if short_unshared else (
+                    _make_nemotron_teacher_cache(model) if base is None else _clone_nemotron_cache(base, device)
+                )
+                if cache is None:
+                    # Short unshared example or model without recurrent cache: project only target positions.
+                    ids = torch.tensor([t_prompt + t_target[:-1]], dtype=torch.long, device=device)
+                    pred_logits = _forward_logits(model, ids, logits_to_keep=len(t_target))[0]
+                    k_eff = min(int(top_k), int(pred_logits.shape[-1]))
+                    top_vals, top_idx = torch.topk(pred_logits.float(), k=k_eff, dim=-1)
+                    cached_targets[idx] = (top_idx.to(torch.int32).cpu(), top_vals.to(torch.bfloat16).cpu())
+                    continue
+
+                last_prompt_logit = prefill_prompt(t_prompt[common_len:], cache)
+                k_eff = min(int(top_k), int(last_prompt_logit.shape[-1]))
+                parts = [torch.topk(last_prompt_logit.float(), k=k_eff, dim=-1)]
+                tgt_in = t_target[:-1]
+                for i in range(0, len(tgt_in), chunk_size):
+                    ids = torch.tensor([tgt_in[i : i + chunk_size]], dtype=torch.long, device=device)
+                    logits = _forward_logits(model, ids, cache=cache)[0]
+                    parts.append(torch.topk(logits.float(), k=k_eff, dim=-1))
+                    del logits
+                vals, indices = zip(*parts)
+                cached_targets[idx] = (torch.cat(indices).int().cpu(), torch.cat(vals).bfloat16().cpu())
+                del cache
+            del base
+    return [cached_targets[i] for i in range(len(examples))]
 
 
 def capture_nemotron_s0_snapshot(
@@ -263,30 +397,26 @@ def capture_nemotron_s0_snapshot(
     tensors: dict[str, torch.Tensor] = {}
 
     with torch.inference_mode():
-        if isinstance(model, TinyNemotronMamba2Model):
-            cache = model.make_cache()
+        cp = _make_nemotron_teacher_cache(model)
+        if cp is not None:
             for i in range(0, len(tokens), chunk_size):
                 ids = torch.tensor([tokens[i : i + chunk_size]], dtype=torch.long, device=device)
-                _ = _forward_logits(model, ids, cache=cache)
-            for s in sites:
-                st = cache.ssm_states[s.layer_idx]
-                assert st is not None
-                tensors[s.key] = st[0].detach().cpu().float()
+                _ = _forward_logits(model, ids, cache=cp, logits_to_keep=1)
         else:
             ids = torch.tensor([tokens], dtype=torch.long, device=device)
-            out = model(input_ids=ids, use_cache=True)
+            out = model(input_ids=ids, use_cache=True, logits_to_keep=1)
             cp = next((getattr(out, k) for k in ("cache", "cache_params", "past_key_values")
                        if getattr(out, k, None) is not None), None)
-            for s in sites:
-                if callable(getattr(cp, "get_recurrent_state", None)):
-                    st = cp.get_recurrent_state(s.layer_idx)
-                elif hasattr(cp, "ssm_states"):
-                    st = cp.ssm_states[s.layer_idx]
-                else:
-                    raise NotImplementedError("HF NemotronH did not expose recurrent states")
-                if st is None or tuple(st.shape[1:]) != s.shape:
-                    raise ValueError(f"Invalid snapshot at {s.key}")
-                tensors[s.key] = st[0].detach().cpu().float()
+        for s in sites:
+            if callable(getattr(cp, "get_recurrent_state", None)):
+                st = cp.get_recurrent_state(s.layer_idx)
+            elif hasattr(cp, "ssm_states"):
+                st = cp.ssm_states[s.layer_idx]
+            else:
+                raise NotImplementedError("HF NemotronH did not expose recurrent states")
+            if st is None or tuple(st.shape[1:]) != s.shape:
+                raise ValueError(f"Invalid snapshot at {s.key}")
+            tensors[s.key] = st[0].detach().cpu().float()
 
     total_params = sum(t.numel() for t in tensors.values())
     save_safetensors_f32(
@@ -406,6 +536,7 @@ def train_nemotron_adapter(
             model=model, tokenizer=tokenizer, cfg=cfg, family="nemotron_h_mamba2", pack_sha256=distill_sha256,
             teacher=teacher_examples, student=student_examples,
             teacher_manual_sha256=manual_meta.get("teacher_manual_sha256"),
+            prefill_chunk_size=_TEACHER_CHUNK_SIZE,
             compute=lambda: _precompute_nemotron_teacher_topk(model, teacher_examples, top_k=cfg.top_k),
         )
         teacher_precompute_s = round(time.perf_counter() - t0, 3)
@@ -476,7 +607,24 @@ def train_nemotron_adapter(
     epoch_metrics: list[dict[str, Any]] = []
     global_step = 0
     shuffle_gen = torch.Generator(device="cpu").manual_seed(cfg.seed)
-    with (_attach_lora_hooks(model, lora_params) if lora_params else ExitStack()):
+    use_grad_ckpt = False
+    with ExitStack() as train_stack:
+        if cfg.grad_checkpoint:
+            if hasattr(model, "activation_checkpointing_enable"):
+                model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+                use_grad_ckpt = True
+            elif hasattr(model, "gradient_checkpointing_enable"):
+                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                use_grad_ckpt = True
+            if use_grad_ckpt:
+                model.train()
+                train_stack.callback(model.eval)
+                if hasattr(model, "activation_checkpointing_disable"):
+                    train_stack.callback(model.activation_checkpointing_disable)
+                elif hasattr(model, "gradient_checkpointing_disable"):
+                    train_stack.callback(model.gradient_checkpointing_disable)
+        if lora_params:
+            train_stack.enter_context(_attach_lora_hooks(model, lora_params))
         for epoch in range(cfg.epochs):
             ep_t0 = time.perf_counter()
             perm = torch.randperm(len(student_examples), generator=shuffle_gen).tolist()
@@ -489,9 +637,8 @@ def train_nemotron_adapter(
 
             for idx_in_epoch, rec_idx in enumerate(perm):
                 s_prompt, s_target = student_examples[rec_idx]
-                full_ids = torch.tensor([s_prompt + s_target], dtype=torch.long, device=device)
+                full_ids = torch.tensor([s_prompt + s_target[:-1]], dtype=torch.long, device=device)
                 tgt_tensor = torch.tensor(s_target, dtype=torch.long, device=device)
-                p_len = len(s_prompt)
                 t_len = len(s_target)
 
                 logits = _forward_logits(
@@ -499,8 +646,10 @@ def train_nemotron_adapter(
                     full_ids,
                     s0=student_s0,
                     s_offset=state_adapter.o_dict if state_adapter is not None else None,
+                    logits_to_keep=t_len,
                 )
-                pred_logits = logits[0, p_len - 1 : p_len - 1 + t_len, :].float()
+                pred_logits = logits[0].float()
+                assert pred_logits.shape[0] == t_len
 
                 if cfg.loss == "kl":
                     assert teacher_topk is not None
@@ -642,6 +791,7 @@ def train_nemotron_adapter(
         "lora_rank": cfg.lora_rank if want_d else None,
         "lora_alpha": cfg.lora_alpha if want_d else None,
         "lora_placement": cfg.lora_placement if want_d else None,
+        "grad_checkpoint": use_grad_ckpt,
         "s0_params": s0_n,
         "o_params": o_n,
         "lora_params": d_n,
