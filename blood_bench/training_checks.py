@@ -14,10 +14,49 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import torch
 
+from .catalog import check_records_eval_overlap
 from .dory_server import render_dory_chat
 
 Example = tuple[list[int], list[int]]
 TopK = list[tuple["torch.Tensor", "torch.Tensor"]]
+
+
+def validate_teacher_manual(arm: str, loss: str, path: Path | None) -> None:
+    if path is not None and (arm == "s0_snapshot" or loss != "kl"):
+        raise ValueError("--teacher-manual requires KL distillation on a training arm")
+
+
+def apply_teacher_manual(
+    records: list[dict[str, Any]], path: Path | None,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Preserve each exported teacher instruction and replace only its guide."""
+    if path is None:
+        return records, {}
+    raw = path.read_bytes()
+    text = raw.decode("utf-8")
+    if not text.strip():
+        raise ValueError(f"Empty --teacher-manual at {path}")
+    # Screen the bytes actually used, including manually edited or third-party guides.
+    if check_records_eval_overlap([("teacher_manual", text)], ngram=12):
+        raise ValueError(f"--teacher-manual at {path} overlaps held-out tasks")
+
+    # Direct and edit records have different first paragraphs. Share the long
+    # resulting strings without mutating messages shared with the student.
+    contexts: dict[str, str] = {}
+    updated = []
+    for rec in records:
+        messages = rec.get("teacher_messages")
+        if not messages or messages[0].get("role") != "system":
+            raise ValueError(f"--teacher-manual requires a leading teacher system message for {rec.get('id')}")
+        content = messages[0].get("content")
+        header = content.replace("\r\n", "\n").partition("\n\n")[0].strip() if isinstance(content, str) else ""
+        if not header:
+            raise ValueError(f"Missing teacher instruction for {rec.get('id')}")
+        if header not in contexts:
+            contexts[header] = header + "\n\n" + text
+        system = {**messages[0], "content": contexts[header]}
+        updated.append({**rec, "teacher_messages": [system, *messages[1:]]})
+    return updated, {"teacher_manual_path": str(path), "teacher_manual_sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def validate_s0_options(
@@ -121,6 +160,7 @@ def _tokenizer_identity(tokenizer: Any) -> str:
 def teacher_targets(
     *, model: torch.nn.Module, tokenizer: Any, cfg: Any, family: str, pack_sha256: str,
     teacher: list[Example], student: list[Example], compute: Callable[[], TopK],
+    teacher_manual_sha256: str | None = None,
 ) -> tuple[TopK, bool]:
     """Require identical supervised IDs and bind ordered cache contents to their inputs."""
     import torch
@@ -145,6 +185,8 @@ def teacher_targets(
             "parameter_dtypes": sorted({str(p.dtype) for p in model.parameters()}),
             "device": next(model.parameters()).device.type,
         }
+        if teacher_manual_sha256 is not None:
+            meta["teacher_manual_sha256"] = teacher_manual_sha256
     if hit:
         payload = torch.load(path, map_location="cpu", weights_only=True)
         if payload.get("meta") != meta:

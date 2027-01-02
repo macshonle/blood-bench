@@ -41,15 +41,25 @@ from .catalog import TINY_ANCHOR, TINY_ANCHOR_OPENCODE
 from .dory_server import load_safetensors_with_meta, render_dory_chat
 from .dory_torch import (
     DORY_GDP_SITES,
+    DoryCache,
     DoryTokenizer,
     DoryTorchModel,
     _GDPCache,
+    _KVCache,
     fla_chunk_gdr_available,
     iter_lora_targets,
 )
 from .telemetry import RunTelemetryTracker
 from .supervision import encode_text, supervised_turns
-from .training_checks import Example, s0_training_stats, teacher_targets, validate_s0_options, window_size
+from .training_checks import (
+    Example,
+    apply_teacher_manual,
+    s0_training_stats,
+    teacher_targets,
+    validate_s0_options,
+    validate_teacher_manual,
+    window_size,
+)
 
 VALID_ARMS: tuple[str, ...] = ("s0_snapshot", "s0", "o", "s0+o", "d", "s0+d", "o+d", "s0+o+d")
 
@@ -85,6 +95,7 @@ class DoryTrainConfig:
     grad_checkpoint: bool = True
     max_records: int = 0  # 0 = use all train records
     frozen_s0_path: Path | None = None
+    teacher_manual_path: Path | None = None
 
 
 def save_safetensors_f32(
@@ -214,6 +225,40 @@ def _encode_example(
     return prompt_ids, target_ids
 
 
+def _teacher_prefix_length(examples: list[Example]) -> int:
+    """Reserve each last prompt token for the first target prediction."""
+    if len(examples) < 2:
+        return 0
+    prompts = [prompt for prompt, _ in examples]
+    length = min(map(len, prompts)) - 1
+    # All prompts share exactly the common prefix of the lexicographic extremes.
+    first, last = min(prompts), max(prompts)
+    for i in range(length):
+        if first[i] != last[i]:
+            length = i
+            break
+    return length if length >= 64 else 0
+
+
+def _clone_teacher_cache(cache: DoryCache, device: torch.device) -> DoryCache:
+    """Copy every populated loop slot, including only the live convolution tail."""
+    def copy_tensor(tensor: torch.Tensor | None) -> torch.Tensor:
+        assert tensor is not None
+        return tensor.to(device=device, copy=True, non_blocking=device.type == "cuda")
+
+    slots: dict[tuple[int, int], _GDPCache | _KVCache] = {}
+    for key, slot in cache.slots.items():
+        if isinstance(slot, _GDPCache):
+            gdp = _GDPCache(copy_tensor(slot.state))
+            gdp.conv_tail = copy_tensor(slot.conv_tail)
+            slots[key] = gdp
+        else:
+            kv = _KVCache()
+            kv.k, kv.v = copy_tensor(slot.k), copy_tensor(slot.v)
+            slots[key] = kv
+    return DoryCache(cache.loops, slots)
+
+
 def _precompute_teacher_topk(
     model: DoryTorchModel,
     examples: list[Example],
@@ -224,37 +269,46 @@ def _precompute_teacher_topk(
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Precompute frozen teacher top-k raw logits for every target token in CPU RAM.
 
-    Uses chunked cached prefill so ~4,700-token `SKILL.md` teacher prompts fit
-    comfortably inside 16 GB VRAM alongside the BF16 model weights.
+    Prefill the common guide once. Keep only one working cache on CUDA and
+    reduce target logits in chunks to bound peak memory for long guides.
     """
     device = model.device
     vocab_size = model.cfg.vocab_size
     k_eff = min(int(top_k), vocab_size)
     cached_targets: list[tuple[torch.Tensor, torch.Tensor]] = []
 
+    def prefill(prompt: list[int], cache: DoryCache) -> torch.Tensor:
+        logits = None
+        for i in range(0, len(prompt), chunk_size):
+            ids = torch.tensor([prompt[i : i + chunk_size]], dtype=torch.long, device=device)
+            logits = model(ids, passes=passes, cache=cache, logits_start=-1)
+        assert logits is not None
+        return logits[0]
+
     with torch.inference_mode():
         model.set_loops(passes)
+        common_len = _teacher_prefix_length(examples)
+        base = None
+        if common_len:
+            base = model.make_cache()
+            prefill(examples[0][0][:common_len], base)
+            if device.type == "cuda":
+                # Two 40k-token attention caches would compete with the frozen weights.
+                base = _clone_teacher_cache(base, torch.device("cpu"))
+
         for t_prompt, t_target in examples:
-            cache = model.make_cache()
-            logits = None
-            for i in range(0, len(t_prompt), chunk_size):
-                ids = torch.tensor([t_prompt[i : i + chunk_size]], dtype=torch.long, device=device)
-                logits = model(ids, passes=passes, cache=cache)
-            assert logits is not None
-            last_prompt_logit = logits[:, -1:, :]  # predicts t_target[0]
-
-            if len(t_target) > 1:
-                tgt_parts = [last_prompt_logit]
-                tgt_in = t_target[:-1]
-                for i in range(0, len(tgt_in), chunk_size):
-                    ids = torch.tensor([tgt_in[i : i + chunk_size]], dtype=torch.long, device=device)
-                    tgt_parts.append(model(ids, passes=passes, cache=cache))
-                pred_logits = torch.cat(tgt_parts, dim=1)[0]
-            else:
-                pred_logits = last_prompt_logit[0]
-
-            top_vals, top_idx = torch.topk(pred_logits.float(), k=k_eff, dim=-1)
-            cached_targets.append((top_idx.to(torch.int32).cpu(), top_vals.to(torch.bfloat16).cpu()))
+            cache = model.make_cache() if base is None else _clone_teacher_cache(base, device)
+            last_prompt_logit = prefill(t_prompt[common_len:], cache)
+            parts = [torch.topk(last_prompt_logit.float(), k=k_eff, dim=-1)]
+            tgt_in = t_target[:-1]
+            for i in range(0, len(tgt_in), chunk_size):
+                ids = torch.tensor([tgt_in[i : i + chunk_size]], dtype=torch.long, device=device)
+                logits = model(ids, passes=passes, cache=cache)[0]
+                parts.append(torch.topk(logits.float(), k=k_eff, dim=-1))
+                del logits
+            vals, indices = zip(*parts)
+            cached_targets.append((torch.cat(indices).int().cpu(), torch.cat(vals).bfloat16().cpu()))
+            del cache
     return cached_targets
 
 
@@ -362,6 +416,7 @@ def train_dory_adapter(
 ) -> dict[str, Any]:
     """Train one Wave 1 Dory 2.0 adapter arm and write `.safetensors` + `.meta.json`."""
     validate_s0_options(cfg.arm, cfg.init_s0_path, cfg.frozen_s0_path, cfg.out_path)
+    validate_teacher_manual(cfg.arm, cfg.loss, cfg.teacher_manual_path)
     if cfg.grad_accum < 1:
         raise ValueError("grad_accum must be positive")
     if cfg.arm not in VALID_ARMS:
@@ -394,6 +449,7 @@ def train_dory_adapter(
 
     records = _load_train_records(cfg.distill_path, max_records=cfg.max_records)
     distill_sha256 = hashlib.sha256(cfg.distill_path.read_bytes()).hexdigest()
+    records, manual_meta = apply_teacher_manual(records, cfg.teacher_manual_path)
 
     if cfg.loss == "kl" and not all("teacher_messages" in r for r in records):
         raise ValueError(
@@ -443,6 +499,7 @@ def train_dory_adapter(
         teacher_topk, teacher_cache_hit = teacher_targets(
             model=model, tokenizer=tokenizer, cfg=cfg, family="dory2", pack_sha256=distill_sha256,
             teacher=teacher_examples, student=student_examples,
+            teacher_manual_sha256=manual_meta.get("teacher_manual_sha256"),
             compute=lambda: _precompute_teacher_topk(model, teacher_examples, passes=cfg.passes, top_k=cfg.top_k),
         )
         teacher_precompute_s = round(time.perf_counter() - t0, 3)
@@ -629,6 +686,7 @@ def train_dory_adapter(
         "passes": str(cfg.passes),
         "seed": str(cfg.seed),
         "distill_sha256": distill_sha256,
+        **manual_meta,
         **frozen_meta,
     }
     if init_s0_sha256 is not None:
@@ -687,6 +745,7 @@ def train_dory_adapter(
         "fp32_mib": round(total_n * 4 / (1024 * 1024), 3),
         "teacher_precompute_s": teacher_precompute_s,
         "teacher_cache_hit": teacher_cache_hit,
+        **manual_meta,
         "teacher_cache_path": str(cfg.teacher_cache_path) if cfg.teacher_cache_path is not None else None,
         "init_s0_path": str(cfg.init_s0_path) if (want_s0 and cfg.init_s0_path is not None) else None,
         "init_s0_sha256": init_s0_sha256,
@@ -709,6 +768,7 @@ def load_and_train_dory(
 ) -> dict[str, Any]:
     """Load Dory 2.0 weights + tokenizer from `model_dir` and run `train_dory_adapter`."""
     validate_s0_options(cfg.arm, cfg.init_s0_path, cfg.frozen_s0_path, cfg.out_path)
+    validate_teacher_manual(cfg.arm, cfg.loss, cfg.teacher_manual_path)
     resolved = device or ("cuda" if torch.cuda.is_available() else "cpu")
     dev = torch.device(resolved)
     dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32

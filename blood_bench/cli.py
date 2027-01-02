@@ -39,7 +39,15 @@ def _finish_reason_counts(runs: list[TaskRun]) -> dict[str, int]:
     return dict(Counter(a.finish_reason or "unknown" for r in runs for a in r.attempts))
 
 
-def _add_s0_options(parser: argparse.ArgumentParser) -> None:
+def _add_training_inputs(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--teacher-cache", type=Path,
+        help="Optional .pt path to save/reuse precomputed teacher top-k logits across arms",
+    )
+    parser.add_argument(
+        "--teacher-manual", type=Path, metavar="PATH",
+        help="Replace the guide in each KL teacher's system message. Use a separate cache for each manual.",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--init-s0", type=Path, metavar="PATH", help="Warm-start trainable S0 from a checkpoint")
     group.add_argument(
@@ -296,13 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("--out", type=Path, required=True, help="Output .safetensors path (also writes .meta.json)")
     p_tr.add_argument("--distill-path", type=Path, default=Path("runs/distill_v3_lang.jsonl"))
     p_tr.add_argument("--skill-path", type=Path, default=_default_skill_path())
-    p_tr.add_argument(
-        "--teacher-cache",
-        type=Path,
-        default=None,
-        help="Optional .pt path to save/reuse precomputed teacher top-k logits across arms",
-    )
-    _add_s0_options(p_tr)
+    _add_training_inputs(p_tr)
     p_tr.add_argument("--loss", choices=["kl", "ce"], default="kl", help="Top-k raw-logit KL or hard-label CE")
     p_tr.add_argument("--student-mode", choices=["tiny_anchor", "no_anchor"], default="tiny_anchor")
     p_tr.add_argument("--passes", type=int, default=4, choices=[1, 2, 3, 4])
@@ -365,13 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ntr.add_argument("--out", type=Path, required=True)
     p_ntr.add_argument("--distill-path", type=Path, default=Path("runs/distill_v3_lang.jsonl"))
     p_ntr.add_argument("--skill-path", type=Path, default=_default_skill_path())
-    p_ntr.add_argument(
-        "--teacher-cache",
-        type=Path,
-        default=None,
-        help="Optional .pt path to save/reuse precomputed teacher top-k logits across arms",
-    )
-    _add_s0_options(p_ntr)
+    _add_training_inputs(p_ntr)
     p_ntr.add_argument("--loss", choices=["kl", "ce"], default="kl")
     p_ntr.add_argument("--student-mode", choices=["tiny_anchor", "no_anchor"], default="tiny_anchor")
     p_ntr.add_argument("--epochs", type=int, default=4)
@@ -395,10 +391,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command in ("train-dory", "train-nemotron"):
-        from .training_checks import validate_s0_options
+        from .training_checks import validate_s0_options, validate_teacher_manual
 
         try:
             validate_s0_options(args.arm, args.init_s0, args.frozen_s0, args.out)
+            validate_teacher_manual(args.arm, args.loss, args.teacher_manual)
         except ValueError as exc:
             parser.error(str(exc))
 
@@ -1194,6 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
             distill_path=args.distill_path,
             skill_path=args.skill_path,
             teacher_cache_path=args.teacher_cache,
+            teacher_manual_path=args.teacher_manual,
             init_s0_path=args.init_s0,
             frozen_s0_path=args.frozen_s0,
             loss=args.loss,
@@ -1276,6 +1274,7 @@ def main(argv: list[str] | None = None) -> int:
             distill_path=args.distill_path,
             skill_path=args.skill_path,
             teacher_cache_path=args.teacher_cache,
+            teacher_manual_path=args.teacher_manual,
             init_s0_path=args.init_s0,
             frozen_s0_path=args.frozen_s0,
             loss=args.loss,

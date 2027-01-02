@@ -60,7 +60,15 @@ from .nemotron_hooks import (
 from .nemotron_state import forward_logits as _forward_logits
 from .telemetry import RunTelemetryTracker
 from .supervision import encode_text, supervised_turns
-from .training_checks import Example, s0_training_stats, teacher_targets, validate_s0_options, window_size
+from .training_checks import (
+    Example,
+    apply_teacher_manual,
+    s0_training_stats,
+    teacher_targets,
+    validate_s0_options,
+    validate_teacher_manual,
+    window_size,
+)
 
 
 @dataclass(frozen=True)
@@ -90,6 +98,7 @@ class NemotronTrainConfig:
     lora_placement: str = "disjoint"  # "disjoint" or "all"
     max_records: int = 0  # 0 = use all train records
     frozen_s0_path: Path | None = None
+    teacher_manual_path: Path | None = None
 
 
 def _resolve_submodule(root: nn.Module, dotted: str) -> nn.Module:
@@ -314,6 +323,7 @@ def train_nemotron_adapter(
 ) -> dict[str, Any]:
     """Train one Wave 2 Nemotron 3 Nano adapter arm and write `.safetensors` + `.meta.json`."""
     validate_s0_options(cfg.arm, cfg.init_s0_path, cfg.frozen_s0_path, cfg.out_path)
+    validate_teacher_manual(cfg.arm, cfg.loss, cfg.teacher_manual_path)
     if cfg.grad_accum < 1:
         raise ValueError("grad_accum must be positive")
     if cfg.arm not in VALID_ARMS:
@@ -343,6 +353,7 @@ def train_nemotron_adapter(
 
     records = _load_train_records(cfg.distill_path, max_records=cfg.max_records)
     distill_sha256 = hashlib.sha256(cfg.distill_path.read_bytes()).hexdigest()
+    records, manual_meta = apply_teacher_manual(records, cfg.teacher_manual_path)
 
     if cfg.loss == "kl" and not all("teacher_messages" in r for r in records):
         raise ValueError("loss='kl' requires Blood distillation records with 'teacher_messages'; use --loss ce for OpenCode SFT JSONL")
@@ -385,6 +396,7 @@ def train_nemotron_adapter(
         teacher_topk, teacher_cache_hit = teacher_targets(
             model=model, tokenizer=tokenizer, cfg=cfg, family="nemotron_h_mamba2", pack_sha256=distill_sha256,
             teacher=teacher_examples, student=student_examples,
+            teacher_manual_sha256=manual_meta.get("teacher_manual_sha256"),
             compute=lambda: _precompute_nemotron_teacher_topk(model, teacher_examples, top_k=cfg.top_k),
         )
         teacher_precompute_s = round(time.perf_counter() - t0, 3)
@@ -569,6 +581,7 @@ def train_nemotron_adapter(
         "loss": cfg.loss,
         "seed": str(cfg.seed),
         "distill_sha256": distill_sha256,
+        **manual_meta,
         **frozen_meta,
     }
     if init_s0_sha256 is not None:
@@ -626,6 +639,7 @@ def train_nemotron_adapter(
         "fp32_mib": round(total_n * 4 / (1024 * 1024), 3),
         "teacher_precompute_s": teacher_precompute_s,
         "teacher_cache_hit": teacher_cache_hit,
+        **manual_meta,
         "teacher_cache_path": str(cfg.teacher_cache_path) if cfg.teacher_cache_path is not None else None,
         "init_s0_path": str(cfg.init_s0_path) if (want_s0 and cfg.init_s0_path is not None) else None,
         "init_s0_sha256": init_s0_sha256,
@@ -647,6 +661,7 @@ def load_and_train_nemotron(
 ) -> dict[str, Any]:
     """Load HF `NemotronHForCausalLM` + tokenizer from `model_dir` and run `train_nemotron_adapter`."""
     validate_s0_options(cfg.arm, cfg.init_s0_path, cfg.frozen_s0_path, cfg.out_path)
+    validate_teacher_manual(cfg.arm, cfg.loss, cfg.teacher_manual_path)
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-untyped]
 
     resolved = device or ("cuda" if torch.cuda.is_available() else "cpu")

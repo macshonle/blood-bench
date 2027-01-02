@@ -57,6 +57,18 @@ uv run --extra cuda python scripts/bench_latency.py --backend torch \
   --model-dir "$DORY_MODEL" --s0 "$S0" --lora "$LORA" --out runs/latency.json
 ```
 
+## Extended teacher context
+
+Build the manual locally from `vendor/blood/` with the Dory BF16 tokenizer. The builder checks for held-out overlap before writing and reports section sizes and a SHA-256 digest.
+
+```sh
+uv run python scripts/build_teacher_manual.py --out runs/teacher_manual.md
+```
+
+For KL distillation, add `--teacher-manual runs/teacher_manual.md --teacher-cache runs/teacher_manual.pt` to `train-dory` or `train-nemotron`. Each teacher keeps its task instruction. Student prompts and the locked pack stay unchanged. Use a separate cache for each model, manual and training input configuration. A mismatched cache is rejected.
+
+Dory prefills a shared prompt prefix of at least 64 tokens once per teacher pass over the pack. On CUDA the base cache lives in host memory while each example uses its own device copy. Mixed instruction or tool formats can shorten the common prefix.
+
 ## Data and experiment boundaries
 
 - The [v3 build recipe](scripts/distill_v3.md) lists local inputs and hashes. Run `uv run python scripts/build_distill_v3.py` to reproduce both locked packs. Trainers default to `runs/distill_v3_lang.jsonl`. Pass the mixed pack explicitly for the separate action intervention. The generic `export-distill` command produces a custom export.
