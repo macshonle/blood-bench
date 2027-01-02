@@ -20,7 +20,7 @@ import struct
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -546,15 +546,56 @@ def make_mlx_cache(model: Any, s0: dict[str, Any] | None = None):
     return cache
 
 
+class _MLXLoRALinear:
+    """Lightweight unmerged LoRA wrapper matching scripts/bench_latency.py and dory_torch.py."""
+
+    def __init__(self, base: Any, a: Any, b: Any, scale: float) -> None:
+        self.base = base
+        self.a = a
+        self.b = b
+        self.scale = scale
+
+    def __call__(self, x: Any) -> Any:
+        delta = (x @ self.a.astype(x.dtype).T) @ self.b.astype(x.dtype).T
+        return self.base(x) + delta * self.scale
+
+
+_ALLOWED_LORA_PROJS = frozenset({"up_proj", "down_proj", "q_proj", "k_proj", "v_proj", "o_proj", "z_proj", "out_proj"})
+
+
+def _iter_adapter_paths(
+    s0_path: Path | None,
+    s_offset_path: Path | None,
+    lora_path: Path | None,
+    adapters: tuple[tuple[str, str, Path], ...],
+) -> list[Path]:
+    paths: list[Path] = []
+    for p in (s0_path, s_offset_path, lora_path):
+        if p is not None:
+            paths.append(Path(p))
+    for _, kind, path in adapters:
+        if kind == "composite":
+            for part in str(path).split("+"):
+                _, _, sub_path = part.partition(":")
+                paths.append(Path(sub_path))
+        else:
+            paths.append(Path(path))
+    return paths
+
+
 class MLXDoryBackend(BaseDoryBackend):
-    """Apple Silicon MLX backend for Dory 2.0 4B with S0 and O (s_offset) hooks."""
+    """Apple Silicon MLX backend for Dory 2.0 4B with S0, O (s_offset), LoRA, bundle, and composite hooks."""
 
     backend_name: str = "mlx"
 
     def memory_stats(self) -> dict[str, Any]:
         mx = self._mx
         mib = 1024.0 * 1024.0
-        out: dict[str, Any] = {"kind": "apple_unified_metal"}
+        out: dict[str, Any] = {
+            "kind": "apple_unified_metal",
+            "weight_dtype": self._weight_dtype,
+            "quantized": self._quantized,
+        }
         for attr, key in (
             ("get_active_memory", "active_mib"),
             ("get_peak_memory", "peak_mib"),
@@ -571,64 +612,219 @@ class MLXDoryBackend(BaseDoryBackend):
         *,
         s0_path: Path | None = None,
         s_offset_path: Path | None = None,
+        lora_path: Path | None = None,
         adapters: tuple[tuple[str, str, Path], ...] = (),
+        model: Any | None = None,
+        tokenizer: Any | None = None,
     ) -> None:
+        for p in _iter_adapter_paths(s0_path, s_offset_path, lora_path, adapters):
+            if not p.is_file():
+                raise FileNotFoundError(f"Adapter file not found: {p}")
+
         import mlx.core as mx
-        import mlx_lm
         import numpy as np
 
         self._mx = mx
         self._np = np
         self._lock = threading.Lock()
-        self.model, self.tokenizer = mlx_lm.load(
-            str(model_dir),
-            tokenizer_config={"trust_remote_code": True},
-            trust_remote_code=True,
-        )
+        if model is not None and tokenizer is not None:
+            self.model = model
+            self.tokenizer = tokenizer
+        else:
+            import mlx_lm
+
+            self.model, self.tokenizer = mlx_lm.load(
+                str(model_dir),
+                tokenizer_config={"trust_remote_code": True},
+                trust_remote_code=True,
+            )
         self.eos_ids = set(getattr(self.tokenizer, "eos_token_ids", []) or [])
         if getattr(self.tokenizer, "eos_token_id", None) is not None:
             self.eos_ids.add(int(self.tokenizer.eos_token_id))
 
-        def _load_dict(p: Path | None) -> dict[str, Any] | None:
+        inner = getattr(self.model, "model", None)
+        embed = getattr(inner, "embed_tokens", None) if inner is not None else None
+        self._weight_dtype = str(getattr(getattr(embed, "weight", None), "dtype", "unknown"))
+        layers = getattr(inner, "layers", ()) if inner is not None else ()
+        self._quantized = any(
+            hasattr(getattr(getattr(layer, "mixer", None), proj, None), "scales")
+            for layer in layers
+            for proj in _ALLOWED_LORA_PROJS
+        )
+
+        def _to_array(shape: tuple[int, ...], buf: bytes, name: str) -> Any:
+            arr = np.frombuffer(buf, dtype="<f4").reshape(shape).copy()
+            if not np.isfinite(arr).all():
+                raise ValueError(f"Non-finite adapter tensor: {name}")
+            return mx.array(arr)
+
+        def _parse_lora(
+            raw_map: dict[str, tuple[tuple[int, ...], bytes]],
+            meta: dict[str, str],
+            *,
+            prefix: str = "",
+        ) -> dict[str, tuple[Any, Any, float]]:
+            alpha = float(meta.get("lora_alpha", "16.0"))
+            if not np.isfinite(alpha) or alpha <= 0:
+                raise ValueError(f"Invalid lora_alpha: {alpha}")
+            grouped: dict[str, dict[str, Any]] = {}
+            for k, (shape, buf) in raw_map.items():
+                if prefix and not k.startswith(prefix):
+                    continue
+                sub = k[len(prefix) :] if prefix else k
+                if sub.endswith(".lora_A"):
+                    mod = sub[: -len(".lora_A")]
+                    grouped.setdefault(mod, {})["A"] = _to_array(shape, buf, k)
+                elif sub.endswith(".lora_B"):
+                    mod = sub[: -len(".lora_B")]
+                    grouped.setdefault(mod, {})["B"] = _to_array(shape, buf, k)
+            out: dict[str, tuple[Any, Any, float]] = {}
+            for mod, pair in grouped.items():
+                if "A" not in pair or "B" not in pair:
+                    raise ValueError(f"Incomplete LoRA pair for {mod}")
+                a_arr, b_arr = pair["A"], pair["B"]
+                rank = int(a_arr.shape[0])
+                if rank < 1 or int(b_arr.shape[1]) != rank:
+                    raise ValueError(f"LoRA rank mismatch for {mod}")
+                self._resolve_lora_target(mod, a_arr.shape, b_arr.shape)
+                out[mod] = (a_arr, b_arr, alpha / float(rank))
+            if out:
+                mx.eval([t for a_t, b_t, _ in out.values() for t in (a_t, b_t)])
+            return out
+
+        def _load_component(
+            kind: str, path: Path
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, tuple[Any, Any, float]] | None]:
+            raw_map, meta = load_safetensors_with_meta(path)
+            fam = meta.get("family")
+            if fam and fam != "dory2":
+                raise ValueError(f"Expected family='dory2' adapter, got {fam!r}: {path}")
+            declared = meta.get("adapter_kind")
+            if declared and declared != kind and not (kind == "bundle" and declared == "bundle"):
+                raise ValueError(f"Adapter kind mismatch for {path}: spec={kind!r}, file={declared!r}")
+            if kind == "s0":
+                d = {k: _to_array(s, b, k) for k, (s, b) in raw_map.items()}
+                mx.eval(d)
+                return d, None, None
+            if kind == "s_offset":
+                d = {k: _to_array(s, b, k) for k, (s, b) in raw_map.items()}
+                mx.eval(d)
+                return None, d, None
+            if kind == "lora":
+                pref = "lora." if any(k.startswith("lora.") for k in raw_map) else ""
+                lora_d = _parse_lora(raw_map, meta, prefix=pref)
+                if not lora_d:
+                    raise ValueError(f"No LoRA tensors found in {path}")
+                return None, None, lora_d
+            if kind == "bundle":
+                s0_d = {
+                    k[len("s0.") :]: _to_array(s, b, k)
+                    for k, (s, b) in raw_map.items()
+                    if k.startswith("s0.")
+                }
+                off_d = {
+                    k[len("s_offset.") :]: _to_array(s, b, k)
+                    for k, (s, b) in raw_map.items()
+                    if k.startswith("s_offset.")
+                }
+                if s0_d:
+                    mx.eval(s0_d)
+                if off_d:
+                    mx.eval(off_d)
+                lora_d = _parse_lora(raw_map, meta, prefix="lora.")
+                if not (s0_d or off_d or lora_d):
+                    raise ValueError(f"No recognized bundle tensors found in {path}")
+                return (s0_d or None), (off_d or None), (lora_d or None)
+            raise ValueError(f"Unsupported adapter kind: {kind!r}")
+
+        def _load_plain(p: Path | None, kind: str) -> Any:
             if p is None:
                 return None
-            raw_map = load_safetensors_f32(p)
-            arrays = {
-                k: mx.array(np.frombuffer(buf, dtype=np.float32).reshape(shape).copy())
-                for k, (shape, buf) in raw_map.items()
-            }
-            mx.eval(arrays)
-            return arrays
+            s0_c, off_c, lora_c = _load_component(kind, p)
+            return s0_c if kind == "s0" else (off_c if kind == "s_offset" else lora_c)
 
-        self.default_pair = (_load_dict(s0_path), _load_dict(s_offset_path))
-        self._adapter_map: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+        self.default_triple = (
+            _load_plain(s0_path, "s0"),
+            _load_plain(s_offset_path, "s_offset"),
+            _load_plain(lora_path, "lora"),
+        )
+        self._adapter_map: dict[
+            str,
+            tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, tuple[Any, Any, float]] | None],
+        ] = {}
         for name, kind, path in adapters:
-            arrs = _load_dict(path)
-            self._adapter_map[name] = (arrs, None) if kind == "s0" else (None, arrs)
+            if kind == "composite":
+                s0_m: dict[str, Any] | None = None
+                off_m: dict[str, Any] | None = None
+                lora_m: dict[str, tuple[Any, Any, float]] | None = None
+                for part in str(path).split("+"):
+                    ckind, _, cpath = part.partition(":")
+                    s0_c, off_c, lora_c = _load_component(ckind, Path(cpath))
+                    if s0_c:
+                        s0_m = {**(s0_m or {}), **s0_c}
+                    if off_c:
+                        off_m = {**(off_m or {}), **off_c}
+                    if lora_c:
+                        lora_m = {**(lora_m or {}), **lora_c}
+                self._adapter_map[name] = (s0_m, off_m, lora_m)
+            else:
+                self._adapter_map[name] = _load_component(kind, path)
         self.adapters = tuple(self._adapter_map.keys())
 
+    def _resolve_lora_target(
+        self, key: str, a_shape: tuple[int, ...], b_shape: tuple[int, ...]
+    ) -> tuple[Any, str, Any]:
+        parts = key.split(".")
+        if (
+            len(parts) != 4
+            or parts[0] != "layers"
+            or parts[2] != "mixer"
+            or not parts[1].isdigit()
+            or parts[3] not in _ALLOWED_LORA_PROJS
+        ):
+            raise ValueError(f"Unexpected MLX LoRA target: {key}")
+        idx = int(parts[1])
+        layers = self.model.model.layers
+        if str(idx) != parts[1] or idx >= len(layers):
+            raise ValueError(f"Out-of-range MLX LoRA layer: {key}")
+        mixer = layers[idx].mixer
+        proj = getattr(mixer, parts[3], None)
+        if proj is None or hasattr(proj, "scales"):
+            raise ValueError(f"Expected dense, unquantized MLX projection for LoRA target {key}")
+        if tuple(proj.weight.shape) != (int(b_shape[0]), int(a_shape[1])):
+            raise ValueError(
+                f"LoRA shape mismatch for {key}: weight={tuple(proj.weight.shape)}, "
+                f"expected={(int(b_shape[0]), int(a_shape[1]))}"
+            )
+        return mixer, parts[3], proj
+
     @contextmanager
-    def _apply_offsets(self, offsets: dict[str, Any] | None):
+    def _apply_adapters(
+        self,
+        offsets: dict[str, Any] | None,
+        lora: dict[str, tuple[Any, Any, float]] | None,
+    ):
         from functools import partial
 
-        saved = []
-        try:
+        with ExitStack() as stack:
+            if lora is not None:
+                for key, (a_arr, b_arr, scale) in lora.items():
+                    mixer, attr, proj = self._resolve_lora_target(key, a_arr.shape, b_arr.shape)
+                    stack.callback(setattr, mixer, attr, proj)
+                    setattr(mixer, attr, _MLXLoRALinear(proj, a_arr, b_arr, scale))
             if offsets is not None:
                 for site in DORY_GDP_SITES:
                     layer = self.model.model.layers[site - 1]
                     mixer = layer.mixer
-                    saved.append((layer, mixer))
+                    stack.callback(setattr, layer, "mixer", mixer)
                     layer.mixer = partial(_offset_gdp_mlx, mixer, offsets[f"p{site}"])
             yield
-        finally:
-            for layer, mixer in saved:
-                layer.mixer = mixer
 
     def generate(self, req: ChatRequest) -> tuple[str, int, int, str]:
         mx = self._mx
         from mlx_lm.sample_utils import apply_top_p
 
-        s0, offsets = self._adapter_map[req.adapter] if req.adapter else self.default_pair
+        s0, offsets, lora = self._adapter_map[req.adapter] if req.adapter else self.default_triple
         tokens = self.tokenizer.encode(req.prompt, add_special_tokens=False)
         with self._lock:
             if hasattr(self.model, "set_loops"):
@@ -637,7 +833,7 @@ class MLXDoryBackend(BaseDoryBackend):
             key = mx.random.key((req.seed or 421) % 2**64)
             generated: list[int] = []
             finish_reason = "length"
-            with self._apply_offsets(offsets):
+            with self._apply_adapters(offsets, lora):
                 chunk = 512
                 hidden = None
                 for i in range(0, len(tokens), chunk):
@@ -1012,6 +1208,7 @@ def build_backend(
     model_dir: str,
     s0_path: Path | None = None,
     s_offset_path: Path | None = None,
+    lora_path: Path | None = None,
     adapters: tuple[tuple[str, str, Path], ...] = (),
 ) -> BaseDoryBackend:
     selected = backend
@@ -1027,6 +1224,7 @@ def build_backend(
             Path(model_dir),
             s0_path=s0_path,
             s_offset_path=s_offset_path,
+            lora_path=lora_path,
             adapters=adapters,
         )
     if selected == "torch":
@@ -1034,6 +1232,7 @@ def build_backend(
             model_dir,
             s0_path=s0_path,
             s_offset_path=s_offset_path,
+            lora_path=lora_path,
             adapters=adapters,
         )
     raise ValueError(f"Unsupported backend: {backend}")

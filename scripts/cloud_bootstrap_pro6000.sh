@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Turnkey Ubuntu 24.04 x86_64 bootstrap for the 120-minute RTX PRO 6000 96GB Wave 2 runbook.
+# Turnkey Ubuntu 24.04 x86_64 bootstrap for the 120-minute 96 GB GPU Phase C
+# (Nemotron 3 Nano 30B-A3B) runbook in STUDY.md Section 7.
+#
 # Usage:
 #   bash scripts/cloud_bootstrap_pro6000.sh [REPO_DIR]
 #
-# Designed for zero debugging on rented cloud GPUs:
-# 1. Installs Ubuntu Python 3.12 headers (`python3.12-dev` for Triton CUDA driver compilation) + tmux.
-# 2. Verifies GPU, CUDA PyTorch wheel, and pinned Blood v0.0.28 compiler.
-# 3. Installs `flash-linear-attention`, `fla-core`, and `einops` with `--no-deps` so the host CUDA PyTorch wheel is untouched.
-# 4. Runs full `uv run pytest` (all 50+ tests on CUDA + FLA) before launching any training.
-# 5. Exports the verified 40-record train-only Blood distillation pack and prints Wave 2 launch commands.
+# Pre-flight checklist:
+# 1. Installs Python 3.12 headers (`python3.12-dev`) + build tools + tmux.
+# 2. Syncs the `uv` environment with `--extra cuda` and verifies CUDA PyTorch.
+# 3. Verifies pinned Blood v0.0.28 (#43475fb3) via `blood-bench preflight`.
+# 4. Runs `uv run --extra cuda pytest` before burning GPU minutes on training.
+# 5. Verifies locked v3 packs (`runs/distill_v3_lang.jsonl`) and prints the
+#    5-cell Phase C Nemotron 3 Nano decisive matrix from STUDY.md Section 7.
 
 set -euo pipefail
 
 REPO_DIR="${1:-$HOME/blood-bench}"
-BLOOD_VERSION_EXPECTED="0.0.28"
+BLOOD_VERSION_EXPECTED="0.0.28 (#43475fb3)"
 
 echo "=== [1/6] System headers & GPU check ==="
 nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv
@@ -35,48 +38,55 @@ cd "$REPO_DIR"
 git pull --ff-only
 git log -1 --oneline
 
-echo "=== [3/6] Sync venv & install FLA (--no-deps to preserve CUDA PyTorch) ==="
-uv sync
-uv pip install --no-deps flash-linear-attention fla-core einops
-uv run python -c "
-import torch, einops, triton, fla
-from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+echo "=== [3/6] Sync uv CUDA environment ==="
+uv sync --python 3.12 --extra cuda
+uv run --extra cuda python -c "
+import torch, transformers
 print('PyTorch:', torch.__version__, 'CUDA:', torch.cuda.is_available(), torch.cuda.get_device_name(0))
-print('FLA:', fla.__file__)
+print('Transformers:', transformers.__version__)
 "
 
 echo "=== [4/6] Verify pinned Blood v${BLOOD_VERSION_EXPECTED} ==="
 export PATH="$HOME/.blood/bin:$PATH"
 if ! command -v blood >/dev/null 2>&1; then
   echo "ERROR: 'blood' not found in PATH or ~/.blood/bin." >&2
-  echo "Install pinned Blood v${BLOOD_VERSION_EXPECTED} (anomalyco/blood) and vendor/blood/SKILL.md before continuing." >&2
+  echo "Install pinned Blood v${BLOOD_VERSION_EXPECTED} and vendor/blood/SKILL.md before continuing." >&2
   exit 1
 fi
 uv run blood-bench preflight
 
-echo "=== [5/6] Run full CUDA + FLA test suite ==="
-uv run pytest -v
+echo "=== [5/6] Run CUDA test suite ==="
+uv run --extra cuda pytest -q
 
-echo "=== [6/6] Verify staged v3 training packs ==="
+echo "=== [6/6] Verify locked v3 training packs ==="
 uv run blood-bench check-overlap --pack runs/distill_v3_lang.jsonl --pack runs/distill_v3_mixed.jsonl
 
 cat <<'EOF'
 
-=== Bootstrap Complete (RTX PRO 6000 96GB Ready) ===
-Next Wave 2 commands (run inside tmux):
-  1. Dory 2.0 4B long-context / overlapping-vs-disjoint O+D ablation:
-     uv run blood-bench train-dory --model-dir nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 \
-       --arm o+d --lora-placement disjoint --out runs/wave2/dory_o_d_disjoint.safetensors
-     uv run blood-bench train-dory --model-dir nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 \
-       --arm o+d --lora-placement all --out runs/wave2/dory_o_d_overlap.safetensors
+=== Bootstrap Complete (96 GB GPU Phase C Ready) ===
+Follow STUDY.md Section 7 (Minimum decisive Nano matrix, dense BF16, seed 421, enable_thinking=False):
+  Cell 1: Frozen Nemotron 3 Nano 30B-A3B baseline on eval (direct, tiny_anchor, --max-tokens 2048)
+  Cell 2: s0_snapshot
+     uv run --extra cuda blood-bench train-nemotron \
+       --arm s0_snapshot --out runs/phase_c/nano_s0_snapshot.safetensors
+  Cell 3: s0_blood (warm-started from Cell 2 snapshot, KL distillation)
+     uv run --extra cuda blood-bench train-nemotron \
+       --arm s0 --init-s0 runs/phase_c/nano_s0_snapshot.safetensors \
+       --teacher-cache runs/phase_c/nano_teacher_cache.pt \
+       --out runs/phase_c/nano_s0_blood.safetensors
+  Cell 4: d_blood (disjoint Attention + shared MoE/MLP LoRA)
+     uv run --extra cuda blood-bench train-nemotron \
+       --arm d --lora-placement disjoint \
+       --teacher-cache runs/phase_c/nano_teacher_cache.pt \
+       --out runs/phase_c/nano_d_blood.safetensors
+  Cell 5: s0+d_blood (joint training from Cell 2 snapshot, matched updates)
+     uv run --extra cuda blood-bench train-nemotron \
+       --arm s0+d --init-s0 runs/phase_c/nano_s0_snapshot.safetensors \
+       --lora-placement disjoint \
+       --teacher-cache runs/phase_c/nano_teacher_cache.pt \
+       --out runs/phase_c/nano_s0_d_blood.safetensors
 
-  2. Stream non-Blood OpenCode SFT slices (normalized question holdout):
-     uv run --extra sft blood-bench export-opencode-sft --slice opencode_build --max-train 2000 --max-holdout 500 \
-       --train-out runs/wave2/opencode_build_train.jsonl --holdout-out runs/wave2/opencode_build_holdout.jsonl
-     uv run --extra sft blood-bench export-opencode-sft --slice opencode_plan --max-train 1000 --max-holdout 250 \
-       --train-out runs/wave2/opencode_plan_train.jsonl --holdout-out runs/wave2/opencode_plan_holdout.jsonl
-
-  3. Before terminating the VM (Minute 112-120), archive & hash all results:
-     tar -czf ~/wave2_results_$(date -u +%Y%m%dT%H%M%SZ).tar.gz runs/
-     sha256sum ~/wave2_results_*.tar.gz
+Before terminating the VM (Minute 112-120), archive & hash all results:
+  tar -czf ~/phase_c_results_$(date -u +%Y%m%dT%H%M%SZ).tar.gz runs/phase_c/
+  sha256sum ~/phase_c_results_*.tar.gz
 EOF

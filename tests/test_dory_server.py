@@ -344,3 +344,103 @@ def test_dory_torch_fla_matches_reference(monkeypatch: pytest.MonkeyPatch) -> No
                 fla_slot = fla_cache.slots[key]
                 assert isinstance(fla_slot, _GDPCache) and fla_slot.state is not None
                 assert torch.allclose(ref_slot.state, fla_slot.state, atol=5e-2, rtol=2e-2)
+
+
+def test_mlx_dory_backend_fails_closed_on_missing_adapter(tmp_path: Path) -> None:
+    from blood_bench.dory_server import MLXDoryBackend
+
+    missing = tmp_path / "missing.safetensors"
+    with pytest.raises(FileNotFoundError):
+        MLXDoryBackend(tmp_path, s0_path=missing)
+    with pytest.raises(FileNotFoundError):
+        MLXDoryBackend(tmp_path, lora_path=missing)
+    with pytest.raises(FileNotFoundError):
+        MLXDoryBackend(tmp_path, adapters=(("joint", "composite", Path(f"s0:{missing}+lora:{missing}")),))
+
+
+def test_mlx_dory_backend_loads_lora_bundle_and_composite_and_restores(tmp_path: Path) -> None:
+    mx = pytest.importorskip("mlx.core")
+    from types import SimpleNamespace
+    from blood_bench.dory_server import DORY_GDP_SITES, MLXDoryBackend
+
+    def _write_st(path: Path, tensors: dict[str, tuple[list[int], list[float]]], meta: dict[str, str]) -> None:
+        header_obj: dict[str, object] = {"__metadata__": meta}
+        blobs = bytearray()
+        for name, (shape, vals) in tensors.items():
+            raw = struct.pack(f"<{len(vals)}f", *vals)
+            start = len(blobs)
+            blobs.extend(raw)
+            header_obj[name] = {"dtype": "F32", "shape": shape, "data_offsets": [start, len(blobs)]}
+        hb = json.dumps(header_obj).encode("utf-8")
+        path.write_bytes(struct.pack("<Q", len(hb)) + hb + bytes(blobs))
+
+    class _Linear:
+        def __init__(self, out_d: int, in_d: int) -> None:
+            self.weight = mx.zeros((out_d, in_d), dtype=mx.float32)
+
+        def __call__(self, x):
+            return x @ self.weight.T
+
+    layers = [SimpleNamespace(mixer=SimpleNamespace(up_proj=_Linear(8, 4))) for _ in range(16)]
+    fake_model = SimpleNamespace(
+        model=SimpleNamespace(
+            embed_tokens=SimpleNamespace(weight=mx.zeros((16, 4), dtype=mx.bfloat16)),
+            layers=layers,
+        )
+    )
+    fake_tok = SimpleNamespace(eos_token_ids=[0], eos_token_id=0)
+
+    s0_tensors = {f"p{s}": ([2, 2, 2], [0.1] * 8) for s in DORY_GDP_SITES}
+    lora_tensors = {
+        "layers.15.mixer.up_proj.lora_A": ([2, 4], [0.5] * 8),
+        "layers.15.mixer.up_proj.lora_B": ([8, 2], [0.25] * 16),
+    }
+    bundle_tensors = {f"s0.{k}": v for k, v in s0_tensors.items()} | {
+        f"lora.{k}": v for k, v in lora_tensors.items()
+    }
+
+    s0_file = tmp_path / "s0.safetensors"
+    lora_file = tmp_path / "lora.safetensors"
+    bundle_file = tmp_path / "bundle.safetensors"
+    _write_st(s0_file, s0_tensors, {"family": "dory2", "adapter_kind": "s0"})
+    _write_st(lora_file, lora_tensors, {"family": "dory2", "adapter_kind": "lora", "lora_alpha": "8.0"})
+    _write_st(bundle_file, bundle_tensors, {"family": "dory2", "adapter_kind": "bundle", "lora_alpha": "8.0"})
+
+    # Kind mismatch must fail closed (e.g. passing a lora file as s_offset).
+    with pytest.raises(ValueError, match="Adapter kind mismatch"):
+        MLXDoryBackend(
+            tmp_path,
+            adapters=(("bad", "s_offset", lora_file),),
+            model=fake_model,
+            tokenizer=fake_tok,
+        )
+
+    backend = MLXDoryBackend(
+        tmp_path,
+        adapters=(
+            ("s0_only", "s0", s0_file),
+            ("lora_only", "lora", lora_file),
+            ("joint", "bundle", bundle_file),
+            ("combo", "composite", Path(f"s0:{s0_file}+lora:{lora_file}")),
+        ),
+        model=fake_model,
+        tokenizer=fake_tok,
+    )
+    assert backend.adapters == ("s0_only", "lora_only", "joint", "combo")
+    stats = backend.memory_stats()
+    assert stats["quantized"] is False
+    assert "bfloat16" in stats["weight_dtype"]
+
+    orig_proj = layers[15].mixer.up_proj
+    s0_j, off_j, lora_j = backend._adapter_map["joint"]
+    assert s0_j is not None and off_j is None and lora_j is not None
+    assert lora_j["layers.15.mixer.up_proj"][2] == pytest.approx(4.0)  # alpha=8 / rank=2
+
+    with backend._apply_adapters(None, lora_j):
+        x = mx.ones((1, 4), dtype=mx.float32)
+        y = layers[15].mixer.up_proj(x)
+        mx.eval(y)
+        # x @ A^T = [2.0, 2.0]; @ B^T = [1.0]*8; * scale(4.0) = [4.0]*8
+        assert float(y[0, 0].item()) == pytest.approx(4.0)
+    # Original projection must be cleanly restored after context exit.
+    assert layers[15].mixer.up_proj is orig_proj

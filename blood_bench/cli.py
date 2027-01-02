@@ -147,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Disable the on-demand `skill` tool in --harness opencode (pure skill-off arm)",
     )
     p_run.add_argument("--temperature", type=float, default=0.0)
-    p_run.add_argument("--max-tokens", type=int, default=1024)
+    p_run.add_argument("--max-tokens", type=int, default=2048)
     p_run.add_argument("--seed", type=int, default=421)
     p_run.add_argument("--timeout-s", type=float, default=120.0)
     p_run.add_argument("--blood-cmd", default="blood", help="e.g. 'blood' or 'wsl blood'")
@@ -227,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rctrl.add_argument("--lang", choices=["python", "rust"], default=None)
     p_rctrl.add_argument("--max-turns", type=int, default=24)
     p_rctrl.add_argument("--temperature", type=float, default=0.0)
-    p_rctrl.add_argument("--max-tokens", type=int, default=1024)
+    p_rctrl.add_argument("--max-tokens", type=int, default=2048)
     p_rctrl.add_argument("--seed", type=int, default=421)
     p_rctrl.add_argument("--timeout-s", type=float, default=120.0)
     p_rctrl.add_argument("--api-key-env", default="")
@@ -258,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rplan.add_argument("--no-skill-tool", action="store_true")
     p_rplan.add_argument("--max-turns", type=int, default=12)
     p_rplan.add_argument("--temperature", type=float, default=0.0)
-    p_rplan.add_argument("--max-tokens", type=int, default=1024)
+    p_rplan.add_argument("--max-tokens", type=int, default=2048)
     p_rplan.add_argument("--seed", type=int, default=421)
     p_rplan.add_argument("--timeout-s", type=float, default=120.0)
     p_rplan.add_argument("--api-key-env", default="")
@@ -275,13 +275,14 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument(
         "--model-dir",
         required=True,
-        help="Local model path (e.g. ../dory2/model) or HF repo ID (nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16)",
+        help="Local dense BF16 model path (e.g. ../dory2/bf16) or HF repo ID (nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16)",
     )
     p_srv.add_argument("--backend", choices=["auto", "mlx", "torch"], default="auto")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8081)
     p_srv.add_argument("--s0-path", type=Path, default=None, help="Optional default S0 .safetensors adapter")
     p_srv.add_argument("--s-offset-path", type=Path, default=None, help="Optional default O (s_offset) .safetensors adapter")
+    p_srv.add_argument("--lora-path", type=Path, default=None, help="Optional default LoRA .safetensors adapter")
     p_srv.add_argument(
         "--adapters",
         action="append",
@@ -292,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_tr = sub.add_parser(
         "train-dory",
-        help="Train or snapshot a Wave 1 Dory 2.0 adapter (s0_snapshot, s0, o, s0+o, d, s0+d, o+d, s0+o+d)",
+        help="Train or snapshot a Dory 2.0 adapter (s0_snapshot, s0, o, s0+o, d, s0+d, o+d, s0+o+d)",
     )
     p_tr.add_argument("--model-dir", required=True, help="Local Dory 2.0 checkpoint folder or HF repo ID")
     p_tr.add_argument(
@@ -352,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ntr = sub.add_parser(
         "train-nemotron",
-        help="Train or snapshot a Wave 2 Nemotron 3 Nano Mamba-2/LoRA adapter (s0_snapshot, s0, o, s0+o, d, s0+d, o+d, s0+o+d)",
+        help="Train or snapshot a Nemotron 3 Nano Mamba-2/LoRA adapter (s0_snapshot, s0, o, s0+o, d, s0+d, o+d, s0+o+d)",
     )
     p_ntr.add_argument(
         "--model-dir",
@@ -1172,6 +1173,7 @@ def main(argv: list[str] | None = None) -> int:
             model_dir=args.model_dir,
             s0_path=args.s0_path,
             s_offset_path=args.s_offset_path,
+            lora_path=args.lora_path,
             adapters=parsed_adapters,
         )
         try:
