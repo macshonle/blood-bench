@@ -54,6 +54,9 @@ def test_teacher_cache_identity_and_alignment(tmp_path):
                 compute=lambda: [(torch.tensor([[0, 1]]), torch.tensor([[0., 1.]]))])
     assert not teacher_targets(**args)[1]
     assert teacher_targets(**args)[1]
+    # Previously cached logits may have been computed with a partial shared chunk.
+    with pytest.raises(ValueError, match="metadata mismatch"):
+        teacher_targets(**args, prefill_chunk_size=512)
     for changed in ({"model": torch.nn.Linear(2, 2)}, {"model": torch.nn.Linear(2, 2).double()},
                     {"cfg": replace(cfg, kl_temp=0.5)}, {"student": [([2], [3])]},
                     {"teacher": [([2], [3])]},

@@ -31,7 +31,7 @@ def _repeated_attention(layer, x):
 
 
 @pytest.mark.parametrize("chunks", [(8,), (4, 3, 1)])
-def test_gqa_matches_repeated_kv_causal_prefill_and_decode(cfg, monkeypatch, chunks):
+def test_attention_repeats_kv_only_for_masked_prefill(cfg, monkeypatch, chunks):
     layer = dory._Attention(cfg)
     x = torch.randn(2, 8, cfg.hidden_size, requires_grad=True)
     expected = _repeated_attention(layer, x)
@@ -39,13 +39,19 @@ def test_gqa_matches_repeated_kv_causal_prefill_and_decode(cfg, monkeypatch, chu
     calls = []
 
     def observe(q, k, v, **kwargs):
-        calls.append((k.shape[1], v.shape[1], kwargs.get("enable_gqa")))
+        calls.append((k.shape[1], v.shape[1], kwargs.get("enable_gqa", False), kwargs.get("attn_mask") is not None))
         return sdpa(q, k, v, **kwargs)
 
     monkeypatch.setattr(F, "scaled_dot_product_attention", observe)
     cache = dory._KVCache() if len(chunks) > 1 else None
     actual = torch.cat([layer(part, cache=cache) for part in x.split(chunks, dim=1)], dim=1)
-    assert calls == [(layer.nkv, layer.nkv, True)] * len(chunks)
+    unmasked = (layer.nkv, layer.nkv, True, False)
+    masked = (layer.nh, layer.nh, False, True)
+    if cache is None:
+        assert calls == [unmasked]
+    else:
+        assert calls == [unmasked, masked, unmasked]
+        assert cache.k.shape[1] == cache.v.shape[1] == layer.nkv
     torch.testing.assert_close(actual, expected, atol=1e-6, rtol=0)
     inputs = (x, *layer.parameters())
     grad = torch.randn_like(actual)
@@ -73,6 +79,16 @@ def test_gqa_fallback_only_for_unsupported_backend(cfg, monkeypatch, error):
     error = torch.OutOfMemoryError("out of memory")
     with pytest.raises(torch.OutOfMemoryError):
         layer(x)
+
+
+def test_gdp_batch_one_cache_owns_only_the_convolution_tail(cfg):
+    layer = dory._GDP(cfg)
+    cache = dory._GDPCache()
+    with torch.inference_mode():
+        layer(torch.randn(1, 32, cfg.hidden_size), cache=cache)
+    tail = cache.conv_tail
+    assert tail.shape == (1, 3, layer.conv1d.in_channels)
+    assert tail.untyped_storage().nbytes() == tail.numel() * tail.element_size()
 
 
 def _delta(state, key, value, beta):

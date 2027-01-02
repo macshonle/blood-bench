@@ -13,8 +13,11 @@ Supported Wave 2 arms:
 - `s0`: Trainable initial Mamba-2 SSM states `S0`.
 - `o`: Trainable non-decaying Mamba-2 readout offsets `O` (`s_offset`).
 - `s0+o`: Joint `S0 + O`.
-- `d`: Standalone LoRA (`placement="disjoint"` targets Attention + MoE/MLP only;
-  `placement="all"` adds Mamba-2 `in_proj`/`out_proj` for overlap ablations).
+- `d`: Standalone LoRA. With `placement="disjoint"`, `D` targets attention and
+  shared MoE/MLP `nn.Linear` projections. This keeps the parameter-matched
+  12.06M `D` arm on layers active on every token,
+  excluding the fused 3D routed-expert parameters in Hugging Face Transformers 5.x.
+  `placement="all"` adds Mamba-2 `in_proj`/`out_proj` for overlap ablations.
 - `s0+d`: Joint `S0` + layer-disjoint LoRA `D`.
 - `o+d`: Joint `O` + layer-disjoint LoRA `D`.
 - `s0+o+d`: Joint `S0 + O + D`.
@@ -59,12 +62,14 @@ from .nemotron_hooks import (
 )
 from .nemotron_state import forward_logits as _forward_logits
 from .telemetry import RunTelemetryTracker
-from .supervision import encode_text, supervised_turns
+from .supervision import encode_text, render_chat_template, supervised_turns
 from .training_checks import (
     Example,
     apply_teacher_manual,
+    check_and_clip_gradients,
     s0_training_stats,
     teacher_targets,
+    training_metadata,
     validate_s0_options,
     validate_teacher_manual,
     window_size,
@@ -158,7 +163,7 @@ def _encode_messages_and_target(
         raise ValueError("Training record must contain either 'target_completion' or 'messages'")
 
     if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
-        prompt_str = tokenizer.apply_chat_template(msgs, tools=rec.get("tools"), tokenize=False, add_generation_prompt=True)
+        prompt_str = render_chat_template(tokenizer, msgs, tools=rec.get("tools"), add_generation_prompt=True)
         eos = getattr(tokenizer, "eos_token", "") or ""
         target_str = target_text + eos
     else:
@@ -207,10 +212,9 @@ def _precompute_nemotron_teacher_topk(
                 else:
                     pred_logits = last_prompt_logit[0]
             else:
-                full_ids = torch.tensor([t_prompt + t_target], dtype=torch.long, device=device)
-                logits = _forward_logits(model, full_ids)
-                p_len = len(t_prompt)
-                pred_logits = logits[0, p_len - 1 : p_len - 1 + len(t_target), :]
+                # The final prompt position predicts target[0]. Skip the unused last target input.
+                ids = torch.tensor([t_prompt + t_target[:-1]], dtype=torch.long, device=device)
+                pred_logits = _forward_logits(model, ids, logits_to_keep=len(t_target))[0]
 
             k_eff = min(int(top_k), int(pred_logits.shape[-1]))
             top_vals, top_idx = torch.topk(pred_logits.float(), k=k_eff, dim=-1)
@@ -225,6 +229,7 @@ def capture_nemotron_s0_snapshot(
     skill_text: str,
     out_path: Path,
     chunk_size: int = 512,
+    model_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Zero-gradient `S0_snapshot` baseline: run `SKILL.md` once and save final Mamba-2 SSM states."""
     from .catalog import check_records_eval_overlap
@@ -247,7 +252,7 @@ def capture_nemotron_s0_snapshot(
         }
     ]
     if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
-        prompt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+        prompt = render_chat_template(tokenizer, msgs, add_generation_prompt=False)
     else:
         prompt = render_dory_chat(msgs, enable_thinking=False, add_generation_prompt=False)
     tokens = list(tokenizer.encode(prompt))
@@ -301,6 +306,7 @@ def capture_nemotron_s0_snapshot(
         "family": "nemotron_h_mamba2",
         "arm": "s0_snapshot",
         "adapter_kind": "s0",
+        "model_dir": str(model_dir) if model_dir is not None else None,
         "out_path": str(out_path),
         "num_sites": len(sites),
         "skill_tokens": len(tokens),
@@ -320,6 +326,8 @@ def train_nemotron_adapter(
     model: nn.Module,
     tokenizer: Any,
     cfg: NemotronTrainConfig,
+    *,
+    model_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Train one Wave 2 Nemotron 3 Nano adapter arm and write `.safetensors` + `.meta.json`."""
     validate_s0_options(cfg.arm, cfg.init_s0_path, cfg.frozen_s0_path, cfg.out_path)
@@ -336,6 +344,7 @@ def train_nemotron_adapter(
             tokenizer,
             skill_text=cfg.skill_path.read_text(encoding="utf-8"),
             out_path=cfg.out_path,
+            model_dir=model_dir,
         )
 
     if cfg.distill_path is None or not cfg.distill_path.is_file():
@@ -466,10 +475,11 @@ def train_nemotron_adapter(
 
     epoch_metrics: list[dict[str, Any]] = []
     global_step = 0
+    shuffle_gen = torch.Generator(device="cpu").manual_seed(cfg.seed)
     with (_attach_lora_hooks(model, lora_params) if lora_params else ExitStack()):
         for epoch in range(cfg.epochs):
             ep_t0 = time.perf_counter()
-            perm = torch.randperm(len(student_examples), generator=torch.Generator().manual_seed(cfg.seed + epoch)).tolist()
+            perm = torch.randperm(len(student_examples), generator=shuffle_gen).tolist()
             optimizer.zero_grad(set_to_none=True)
             ep_loss_sum = 0.0
             ep_kl_sum = 0.0
@@ -523,8 +533,7 @@ def train_nemotron_adapter(
                             if (param.grad is None or not torch.isfinite(param.grad).all()
                                     or not torch.count_nonzero(param.grad)):
                                 raise ValueError(f"Missing, zero or invalid first state gradient at {key}")
-                    if cfg.max_grad_norm > 0.0:
-                        torch.nn.utils.clip_grad_norm_(all_params, cfg.max_grad_norm)
+                    check_and_clip_gradients(all_params, cfg.max_grad_norm)
                     optimizer.step()
                     scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
@@ -622,6 +631,7 @@ def train_nemotron_adapter(
         "num_sites": len(sites),
         "supervised_turns": len(student_examples),
         "num_records": len(records),
+        **training_metadata(cfg, model_dir),
         "loss": cfg.loss,
         "student_mode": cfg.student_mode,
         "epochs": cfg.epochs,
@@ -674,4 +684,4 @@ def load_and_train_nemotron(
         torch_dtype=dtype,
         trust_remote_code=False,
     ).to(dev)
-    return train_nemotron_adapter(model, tokenizer, cfg)
+    return train_nemotron_adapter(model, tokenizer, cfg, model_dir=model_dir)

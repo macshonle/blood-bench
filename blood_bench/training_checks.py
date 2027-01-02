@@ -122,6 +122,40 @@ def window_size(index: int, total: int, grad_accum: int) -> int:
     return min(grad_accum, total - (index // grad_accum) * grad_accum)
 
 
+def check_and_clip_gradients(params: list[torch.nn.Parameter], max_grad_norm: float) -> None:
+    """Reject divergent updates before AdamW can change any parameter or optimizer state."""
+    import torch
+
+    if max_grad_norm > 0:
+        try:
+            torch.nn.utils.clip_grad_norm_(params, max_grad_norm, error_if_nonfinite=True)
+        except RuntimeError as exc:
+            if "non-finite" not in str(exc):
+                raise
+            raise ValueError("Non-finite gradient norm") from exc
+    else:
+        # Reduce on device to avoid a host synchronization per parameter.
+        finite = [torch.isfinite(p.grad).all() for p in params if p.grad is not None]
+        if finite and not torch.stack(finite).all():
+            raise ValueError("Non-finite gradient")
+
+
+def training_metadata(cfg: Any, model_dir: str | Path | None) -> dict[str, Any]:
+    """Training settings shared by the Dory and Nemotron sidecars."""
+    return {
+        "model_dir": str(model_dir) if model_dir is not None else None,
+        "kl_temp": cfg.kl_temp,
+        "ce_weight": cfg.ce_weight,
+        "top_k": cfg.top_k,
+        "grad_accum": cfg.grad_accum,
+        "warmup_ratio": cfg.warmup_ratio,
+        "weight_decay": cfg.weight_decay,
+        "max_grad_norm": cfg.max_grad_norm,
+        "max_seq_len": cfg.max_seq_len,
+        "max_records": cfg.max_records,
+    }
+
+
 def _digest(obj: Any) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -161,6 +195,7 @@ def teacher_targets(
     *, model: torch.nn.Module, tokenizer: Any, cfg: Any, family: str, pack_sha256: str,
     teacher: list[Example], student: list[Example], compute: Callable[[], TopK],
     teacher_manual_sha256: str | None = None,
+    prefill_chunk_size: int | None = None,
 ) -> tuple[TopK, bool]:
     """Require identical supervised IDs and bind ordered cache contents to their inputs."""
     import torch
@@ -187,6 +222,9 @@ def teacher_targets(
         }
         if teacher_manual_sha256 is not None:
             meta["teacher_manual_sha256"] = teacher_manual_sha256
+        if prefill_chunk_size is not None:
+            # Old Dory prefixes could end inside a chunk, changing rounded logits.
+            meta["prefill_chunk_size"] = prefill_chunk_size
     if hit:
         payload = torch.load(path, map_location="cpu", weights_only=True)
         if payload.get("meta") != meta:

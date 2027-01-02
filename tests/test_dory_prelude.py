@@ -65,6 +65,7 @@ def test_student_prelude_logits_loss_and_gradients(arm, scope, placement, stop):
         with patch.object(torch.utils.checkpoint, "checkpoint", wraps=torch.utils.checkpoint.checkpoint) as ckpt:
             bypassed = run(grad_checkpoint=True)
         assert ckpt.call_count == len(model.layers) + model.cfg.n_recurrent_layers - stop
+        assert all(call.kwargs["preserve_rng_state"] is False for call in ckpt.call_args_list)
     assert visits and (visits == [False] if stop else all(visits))
     compare(bypassed, reference)
     with torch.inference_mode():

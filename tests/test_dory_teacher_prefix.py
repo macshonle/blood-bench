@@ -35,9 +35,10 @@ def test_teacher_prefills_once_and_matches_independent_prompts():
     with model.register_forward_pre_hook(record, with_kwargs=True):
         cached = _precompute_teacher_topk(model, examples, **settings)
     base, *branches = calls.values()
-    assert base == [prefix[:32], prefix[32:64], prefix[64:]]
+    assert base == [prefix[:32], prefix[32:64]]
     for (prompt, target), chunks in zip(examples, branches, strict=True):
-        assert [token for chunk in chunks for token in chunk] == prompt[len(prefix):] + target[:-1]
+        # A partial chunk stays with the suffix to preserve the original reduction order.
+        assert [token for chunk in chunks for token in chunk] == prompt[64:] + target[:-1]
 
     # One example cannot share a cache. Each reference starts at token zero.
     for example, (ids, values) in zip(examples, cached, strict=True):
@@ -45,7 +46,34 @@ def test_teacher_prefills_once_and_matches_independent_prompts():
         assert ids.shape == values.shape == (len(example[1]), 8)
         assert ids.dtype == torch.int32 and values.dtype == torch.bfloat16
         assert torch.equal(ids, ref_ids)
-        torch.testing.assert_close(values.float(), ref_values.float(), rtol=1e-5, atol=1e-6)
+        assert torch.equal(values, ref_values)
+
+
+def test_interleaved_teacher_headers_prefill_once_each_and_preserve_order():
+    model = DoryTorchModel.tiny(seed=421)
+    direct, edit = list(range(100)), list(range(64)) + list(reversed(range(64, 108)))
+    examples = [
+        (direct + [83, 84], [7]),
+        (edit + [91, 92], [2, 3, 4]),
+        (direct[:96], [5, 6]),  # Reserve the last prompt token even on a chunk boundary.
+        (edit + [95, 96], [11, 12]),
+        (direct + [88, 89], [8, 9, 10]),
+        ([11, 12], [13]),
+    ]
+    settings = dict(passes=1, top_k=8, chunk_size=96)
+    calls = {}
+
+    def record(_model, args, kwargs):
+        calls.setdefault(kwargs["cache"], []).extend(args[0][0].tolist())
+
+    with model.register_forward_pre_hook(record, with_kwargs=True):
+        grouped = _precompute_teacher_topk(model, examples, **settings)
+    assert list(calls.values()).count(direct[:96]) == list(calls.values()).count(edit[:96]) == 1
+    assert len(calls) == len(examples) + 2
+    for example, (ids, values) in zip(examples, grouped, strict=True):
+        (expected_ids, expected_values), = _precompute_teacher_topk(model, [example], **settings)
+        assert torch.equal(ids, expected_ids)
+        assert torch.equal(values, expected_values)
 
 
 @pytest.mark.parametrize("pin_memory", [False, True])
@@ -89,7 +117,7 @@ def test_cuda_teacher_branches_restore_from_one_pinned_cache(monkeypatch):
         return clone
 
     monkeypatch.setattr("blood_bench.dory_train._clone_teacher_cache", record)
-    _precompute_teacher_topk(model, examples, passes=1, top_k=8)
+    _precompute_teacher_topk(model, examples, passes=1, top_k=8, chunk_size=64)
     (_, host), (source_a, branch_a), (source_b, branch_b) = copies
     assert source_a is source_b is host
     assert branch_a is not branch_b

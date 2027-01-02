@@ -54,8 +54,10 @@ from .supervision import encode_text, supervised_turns
 from .training_checks import (
     Example,
     apply_teacher_manual,
+    check_and_clip_gradients,
     s0_training_stats,
     teacher_targets,
+    training_metadata,
     validate_s0_options,
     validate_teacher_manual,
     window_size,
@@ -63,6 +65,8 @@ from .training_checks import (
 
 VALID_ARMS: tuple[str, ...] = ("s0_snapshot", "s0", "o", "s0+o", "d", "s0+d", "o+d", "s0+o+d")
 _PRELUDE_CACHE_LIMIT_BYTES = 2 * 1024**3
+_MIN_TEACHER_PREFIX = 64
+_TEACHER_CHUNK_SIZE = 512
 
 
 @dataclass(frozen=True)
@@ -111,6 +115,8 @@ def save_safetensors_f32(
     blobs = bytearray()
     for name in sorted(tensors.keys()):
         arr = tensors[name].detach().cpu().to(torch.float32).contiguous()
+        if not torch.isfinite(arr).all():
+            raise ValueError(f"Non-finite checkpoint tensor: {name}")
         raw = arr.numpy().tobytes()
         start = len(blobs)
         blobs.extend(raw)
@@ -259,7 +265,17 @@ def _teacher_prefix_length(examples: list[Example]) -> int:
         if first[i] != last[i]:
             length = i
             break
-    return length if length >= 64 else 0
+    return length if length >= _MIN_TEACHER_PREFIX else 0
+
+
+def _teacher_prefix_groups(examples: list[Example], chunk_size: int) -> list[list[int]]:
+    """Bucket by the first reusable chunk, leaving short prompts independent."""
+    minimum = max(_MIN_TEACHER_PREFIX, chunk_size)
+    groups: dict[tuple[int, ...], list[int]] = {}
+    for idx, (prompt, _) in enumerate(examples):
+        key = tuple(prompt[:minimum]) if len(prompt) > minimum else ()
+        groups.setdefault(key, []).append(idx)
+    return list(groups.values())
 
 
 def _clone_teacher_cache(cache: DoryCache, device: torch.device, pin_memory: bool = False) -> DoryCache:
@@ -292,17 +308,19 @@ def _precompute_teacher_topk(
     *,
     passes: int,
     top_k: int,
-    chunk_size: int = 512,
+    chunk_size: int = _TEACHER_CHUNK_SIZE,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Precompute frozen teacher top-k raw logits for every target token in CPU RAM.
 
-    Prefill the common guide once. Keep only one working cache on CUDA and
+    Prefill each common guide once. Keep only one working cache on CUDA and
     reduce target logits in chunks to bound peak memory for long guides.
     """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
     device = model.device
     vocab_size = model.cfg.vocab_size
     k_eff = min(int(top_k), vocab_size)
-    cached_targets: list[tuple[torch.Tensor, torch.Tensor]] = []
+    cached_targets: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def prefill(prompt: list[int], cache: DoryCache) -> torch.Tensor:
         logits = None
@@ -314,29 +332,34 @@ def _precompute_teacher_topk(
 
     with torch.inference_mode():
         model.set_loops(passes)
-        common_len = _teacher_prefix_length(examples)
-        base = None
-        if common_len:
-            base = model.make_cache()
-            prefill(examples[0][0][:common_len], base)
-            if device.type == "cuda":
-                # Two 40k-token attention caches would compete with the frozen weights.
-                base = _clone_teacher_cache(base, torch.device("cpu"), pin_memory=True)
+        for group in _teacher_prefix_groups(examples, chunk_size):
+            common_len = _teacher_prefix_length([examples[idx] for idx in group])
+            # Preserve the exact kernel shapes of independent prefills. Splitting
+            # a partial chunk at a header boundary can change even the top-k IDs.
+            common_len -= common_len % chunk_size
+            base = None
+            if common_len:
+                base = model.make_cache()
+                prefill(examples[group[0]][0][:common_len], base)
+                if device.type == "cuda":
+                    # Two 40k-token attention caches would compete with the frozen weights.
+                    base = _clone_teacher_cache(base, torch.device("cpu"), pin_memory=True)
 
-        for t_prompt, t_target in examples:
-            cache = model.make_cache() if base is None else _clone_teacher_cache(base, device)
-            last_prompt_logit = prefill(t_prompt[common_len:], cache)
-            parts = [torch.topk(last_prompt_logit.float(), k=k_eff, dim=-1)]
-            tgt_in = t_target[:-1]
-            for i in range(0, len(tgt_in), chunk_size):
-                ids = torch.tensor([tgt_in[i : i + chunk_size]], dtype=torch.long, device=device)
-                logits = model(ids, passes=passes, cache=cache)[0]
-                parts.append(torch.topk(logits.float(), k=k_eff, dim=-1))
-                del logits
-            vals, indices = zip(*parts)
-            cached_targets.append((torch.cat(indices).int().cpu(), torch.cat(vals).bfloat16().cpu()))
-            del cache
-    return cached_targets
+            for idx in group:
+                t_prompt, t_target = examples[idx]
+                cache = model.make_cache() if base is None else _clone_teacher_cache(base, device)
+                last_prompt_logit = prefill(t_prompt[common_len:], cache)
+                parts = [torch.topk(last_prompt_logit.float(), k=k_eff, dim=-1)]
+                tgt_in = t_target[:-1]
+                for i in range(0, len(tgt_in), chunk_size):
+                    ids = torch.tensor([tgt_in[i : i + chunk_size]], dtype=torch.long, device=device)
+                    logits = model(ids, passes=passes, cache=cache)[0]
+                    parts.append(torch.topk(logits.float(), k=k_eff, dim=-1))
+                    del logits
+                vals, indices = zip(*parts)
+                cached_targets[idx] = (torch.cat(indices).int().cpu(), torch.cat(vals).bfloat16().cpu())
+                del cache
+    return [cached_targets[i] for i in range(len(examples))]
 
 
 def capture_s0_snapshot(
@@ -348,6 +371,7 @@ def capture_s0_snapshot(
     passes: int = 4,
     snapshot_loop: str = "last",
     chunk_size: int = 512,
+    model_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Zero-gradient `S0_snapshot` baseline: run `SKILL.md` once and save final GDP states."""
     if snapshot_loop not in ("last", "mean", "first"):
@@ -381,7 +405,7 @@ def capture_s0_snapshot(
         cache = model.make_cache()
         for i in range(0, len(tokens), chunk_size):
             ids = torch.tensor([tokens[i : i + chunk_size]], dtype=torch.long, device=device)
-            _ = model(ids, passes=passes, cache=cache)
+            _ = model(ids, passes=passes, cache=cache, logits_start=-1)
 
     tensors: dict[str, torch.Tensor] = {}
     for site in DORY_GDP_SITES:
@@ -419,6 +443,7 @@ def capture_s0_snapshot(
     meta: dict[str, Any] = {
         "arm": "s0_snapshot",
         "adapter_kind": "s0",
+        "model_dir": str(model_dir) if model_dir is not None else None,
         "out_path": str(out_path),
         "passes": passes,
         "snapshot_loop": snapshot_loop,
@@ -440,6 +465,8 @@ def train_dory_adapter(
     model: DoryTorchModel,
     tokenizer: Any,
     cfg: DoryTrainConfig,
+    *,
+    model_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Train one Wave 1 Dory 2.0 adapter arm and write `.safetensors` + `.meta.json`."""
     validate_s0_options(cfg.arm, cfg.init_s0_path, cfg.frozen_s0_path, cfg.out_path)
@@ -458,6 +485,7 @@ def train_dory_adapter(
             out_path=cfg.out_path,
             passes=cfg.passes,
             snapshot_loop=cfg.snapshot_loop,
+            model_dir=model_dir,
         )
 
     if cfg.distill_path is None or not cfg.distill_path.is_file():
@@ -527,6 +555,7 @@ def train_dory_adapter(
             model=model, tokenizer=tokenizer, cfg=cfg, family="dory2", pack_sha256=distill_sha256,
             teacher=teacher_examples, student=student_examples,
             teacher_manual_sha256=manual_meta.get("teacher_manual_sha256"),
+            prefill_chunk_size=_TEACHER_CHUNK_SIZE,
             compute=lambda: _precompute_teacher_topk(model, teacher_examples, passes=cfg.passes, top_k=cfg.top_k),
         )
         teacher_precompute_s = round(time.perf_counter() - t0, 3)
@@ -604,9 +633,10 @@ def train_dory_adapter(
 
     epoch_metrics: list[dict[str, Any]] = []
     global_step = 0
+    shuffle_gen = torch.Generator(device="cpu").manual_seed(cfg.seed)
     for epoch in range(cfg.epochs):
         ep_t0 = time.perf_counter()
-        perm = torch.randperm(len(student_examples), generator=torch.Generator().manual_seed(cfg.seed + epoch)).tolist()
+        perm = torch.randperm(len(student_examples), generator=shuffle_gen).tolist()
         optimizer.zero_grad(set_to_none=True)
         ep_loss_sum = 0.0
         ep_kl_sum = 0.0
@@ -663,8 +693,7 @@ def train_dory_adapter(
             accum_count += 1
 
             if accum_count >= cfg.grad_accum or is_last:
-                if cfg.max_grad_norm > 0.0:
-                    torch.nn.utils.clip_grad_norm_(all_params, cfg.max_grad_norm)
+                check_and_clip_gradients(all_params, cfg.max_grad_norm)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
@@ -761,6 +790,7 @@ def train_dory_adapter(
         "distill_sha256": distill_sha256,
         "supervised_turns": len(student_examples),
         "num_records": len(records),
+        **training_metadata(cfg, model_dir),
         "loss": cfg.loss,
         "student_mode": cfg.student_mode,
         "passes": cfg.passes,
@@ -816,4 +846,4 @@ def load_and_train_dory(
         folder = Path(snapshot_download(repo_id=str(model_dir)))
     tokenizer = DoryTokenizer(folder)
     model = DoryTorchModel.from_folder(folder, device=dev, dtype=dtype)
-    return train_dory_adapter(model, tokenizer, cfg)
+    return train_dory_adapter(model, tokenizer, cfg, model_dir=model_dir)

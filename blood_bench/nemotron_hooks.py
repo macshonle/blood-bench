@@ -12,7 +12,8 @@ Provides:
   using 96 GB RTX PRO 6000 compute.
 - `discover_mamba2_sites(model)` and `iter_nemotron_lora_targets(model, ...)`:
   introspects either `TinyNemotronMamba2Model` or a live HF `NemotronHForCausalLM`
-  to locate Mamba-2 sites and layer-disjoint (Attention + MoE/MLP) LoRA targets.
+  to locate Mamba-2 sites and layer-disjoint LoRA targets in attention and
+  shared MoE/MLP linear projections.
 - `NemotronStateAdapter`: holds FP32 `S0` (`m{idx}`) and/or `O` (`s_offset`,
   `m{idx}`) parameters of shape `(num_heads, head_dim, ssm_state_size)`, with
   safetensors serialization compatible with `blood_bench.dory_train`.
@@ -167,7 +168,8 @@ class NemotronMamba2Mixer(nn.Module):
             pad = conv_xbc.new_zeros((batch, keep, self.conv_dim))
             conv_in = torch.cat((pad, conv_xbc), dim=1)
         if cache is not None:
-            cache.conv_states[self.layer_idx] = conv_in[:, -keep:, :].contiguous()
+            # At batch size one the slice is already contiguous and retains the full prefill.
+            cache.conv_states[self.layer_idx] = conv_in[:, -keep:, :].clone()
 
         xbc = F.silu(self.conv1d(conv_in.transpose(1, 2)).transpose(1, 2))
         x_raw, b_raw, c_raw = torch.split(
@@ -417,13 +419,13 @@ def iter_nemotron_lora_targets(
     *,
     placement: str = "disjoint",
 ) -> list[str]:
-    """Return dotted module names for Nemotron-H LoRA (`D`).
+    """Return dotted names of `nn.Linear` modules for Nemotron-H LoRA (`D`).
 
-    - `placement="disjoint"`: Attention (`q_proj`, `k_proj`, `v_proj`, `o_proj`)
-      and MoE/MLP (`up_proj`, `down_proj`, `gate_proj`) linear projections ONLY —
-      strictly excluding all Mamba-2 (`block_type == "mamba"`) layers.
-    - `placement="all"`: additionally includes Mamba-2 `in_proj` and `out_proj`
-      for Wave 2 overlapping-interference ablations.
+    Disjoint placement targets attention and shared MoE/MLP projections.
+    Transformers 5.x packs routed experts into 3D parameters, which are
+    intentionally excluded so the 12.06M parameter budget targets projections
+    active on every token. Placement `all` also includes Mamba-2 `in_proj` and
+    `out_proj` for overlap ablations.
     """
     if placement not in ("disjoint", "all"):
         raise ValueError(f"Unsupported LoRA placement: {placement!r}")

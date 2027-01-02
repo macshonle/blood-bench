@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import statistics
+import struct
 from itertools import product
 from types import SimpleNamespace
 
@@ -132,7 +133,6 @@ def test_s0_checkpoint_rejections(tmp_path):
         (states, {"family": "dory2"}),
         (states, dict(meta, family="other")),
         (dict(states, p15=torch.ones(4, 2, 8)), meta),
-        (dict(states, p15=torch.full(shape, float("nan"))), meta),
         ({k: v for k, v in states.items() if k != "p15"}, meta),
         (dict(states, p16=states["p15"]), meta),
     ]:
@@ -141,7 +141,13 @@ def test_s0_checkpoint_rejections(tmp_path):
             decay.load_s0(path, shape)
 
     save_safetensors_f32(path, states, meta)
-    path.write_bytes(path.read_bytes().replace(b'"F32"', b'"I32"', 1))
+    # The writer now rejects non-finite weights. Simulate corruption after a valid write.
+    valid = path.read_bytes()
+    path.write_bytes(valid[:-4] + struct.pack("<f", float("nan")))
+    with pytest.raises(ValueError, match="Non-finite S0 tensor"):
+        decay.load_s0(path, shape)
+
+    path.write_bytes(valid.replace(b'"F32"', b'"I32"', 1))
     with pytest.raises(ValueError):
         decay.load_s0(path, shape)
 

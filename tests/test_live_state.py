@@ -124,6 +124,22 @@ def test_hf_cache_prefill_and_two_generation_steps():
         torch.testing.assert_close(torch.cat(pieces, dim=1), full, atol=1e-5, rtol=1e-4)
 
 
+def test_hf_teacher_projects_only_target_positions():
+    from blood_bench.nemotron_train import _precompute_nemotron_teacher_topk
+
+    model = _native_hf().eval().requires_grad_(False)
+    prompt, target = [3, 6, 9, 10, 11, 12], [4, 5, 8, 2]
+    with torch.inference_mode():
+        full = forward_logits(model, torch.tensor([prompt + target]))
+        expected = full[0, len(prompt) - 1:-1].topk(8)
+    projected = []
+    with model.lm_head.register_forward_pre_hook(lambda _, args: projected.append(args[0].shape[1])):
+        (ids, values), = _precompute_nemotron_teacher_topk(model, [(prompt, target)], top_k=8)
+    assert projected == [len(target)]
+    assert torch.equal(ids, expected.indices.int())
+    assert torch.equal(values, expected.values.bfloat16())
+
+
 def _enable_checkpointing(model, reentrant):
     options = {"use_reentrant": reentrant}
     if hasattr(model, "activation_checkpointing_enable"):

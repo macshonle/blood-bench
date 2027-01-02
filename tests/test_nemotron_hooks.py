@@ -18,6 +18,20 @@ def test_nemotron_3_nano_30b_geometry_matches_spec() -> None:
     assert cfg.total_state_params == 23 * 64 * 64 * 128  # 12,058,624 FP32 params (46.0 MiB)
 
 
+def test_nemotron_batch_one_cache_owns_only_the_convolution_tail() -> None:
+    torch = pytest.importorskip("torch")
+    from blood_bench.nemotron_hooks import TinyNemotronMamba2Model
+
+    model = TinyNemotronMamba2Model.create(seed=5)
+    cache = model.make_cache()
+    with torch.inference_mode():
+        model(torch.arange(32).unsqueeze(0), cache=cache)
+    for index in model.cfg.mamba_layer_indices:
+        tail = cache.conv_states[index]
+        assert tail.shape == (1, 3, model.layers[index].mixer.conv_dim)
+        assert tail.untyped_storage().nbytes() == tail.numel() * tail.element_size()
+
+
 def test_nemotron_mamba2_cached_decode_matches_full_with_s0_and_o() -> None:
     torch = pytest.importorskip("torch")
     from blood_bench.nemotron_hooks import (

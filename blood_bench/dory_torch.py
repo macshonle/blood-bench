@@ -299,7 +299,8 @@ class _GDP(nn.Module):
             pad = mixed.new_zeros((batch, keep, mixed.shape[-1]))
             conv_in = torch.cat((pad, mixed), dim=1)
         if cache is not None:
-            cache.conv_tail = conv_in[:, -keep:, :].contiguous()
+            # At batch size one the slice is already contiguous and retains the full prefill.
+            cache.conv_tail = conv_in[:, -keep:, :].clone()
 
         conv = F.silu(self.conv1d(conv_in.transpose(1, 2)).transpose(1, 2))
         v, k, q = conv.split((m * hv * dv, m * hk * dk, hk * dk), dim=-1)
@@ -426,7 +427,9 @@ class _Attention(nn.Module):
         self.o_proj = nn.Linear(d * self.nh, w, bias=False)
 
     def _sdpa(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any) -> torch.Tensor:
-        if self.groups > 1:
+        # A cached prefill mask can force CUDA GQA onto the full attention-matrix
+        # path. Expand only the working K/V tensors for masked calls or older builds.
+        if self.groups > 1 and kwargs.get("attn_mask") is None:
             try:
                 return F.scaled_dot_product_attention(q, k, v, enable_gqa=True, **kwargs)
             except TypeError as exc:
@@ -438,6 +441,7 @@ class _Attention(nn.Module):
                 unsupported = "gqa" in message and ("support" in message or "implemented" in message)
                 if not unsupported and "no available kernel" not in message and "no viable backend" not in message:
                     raise
+        if self.groups > 1:
             k = k.repeat_interleave(self.groups, dim=1)
             v = v.repeat_interleave(self.groups, dim=1)
         return F.scaled_dot_product_attention(q, k, v, **kwargs)
@@ -716,6 +720,7 @@ class DoryTorchModel(nn.Module):
                     init_s0,
                     off,
                     use_reentrant=False,
+                    preserve_rng_state=False,  # Dory layers have no dropout.
                 )
             return layer(x, cond=cond, cache=slot, s0=init_s0, s_offset=off, lora=lora)
 

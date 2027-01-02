@@ -179,8 +179,9 @@ def forward_logits(
     s0: dict[str, torch.Tensor] | None = None,
     s_offset: dict[str, torch.Tensor] | None = None,
     cache: Any | None = None,
+    logits_to_keep: int | None = None,
 ) -> torch.Tensor:
-    """Run an unpadded sequence with state applied on each mixer invocation, including replay."""
+    """Apply states to every mixer invocation and optionally return only the last N logits."""
     adapters = []
     if s0 is not None or s_offset is not None:
         layers = _get_layers(model)
@@ -202,6 +203,9 @@ def forward_logits(
                 s_offset[site.key] if s_offset is not None else None, cache,
             ))
     kwargs: dict[str, Any] = {}
+    tiny = isinstance(model, TinyNemotronMamba2Model)
+    if logits_to_keep is not None and not tiny:
+        kwargs["logits_to_keep"] = logits_to_keep
     params = inspect.signature(model.forward).parameters
     if "use_cache" in params:
         kwargs["use_cache"] = cache is not None
@@ -221,6 +225,8 @@ def forward_logits(
     if missed:
         raise NotImplementedError(f"Requested state injection bypassed by mixer(s) {missed}")
     logits = output.logits if hasattr(output, "logits") else output
+    if tiny and logits_to_keep is not None:
+        logits = logits[:, -logits_to_keep:, :]
     if torch.is_grad_enabled() and not logits.requires_grad and any(
         state.requires_grad for tensors in (s0, s_offset) if tensors for state in tensors.values()
     ):

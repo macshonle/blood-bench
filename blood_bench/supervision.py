@@ -21,15 +21,23 @@ def encode_text(tokenizer: Any, text: str) -> list[int]:
     return list(getattr(encoded, "ids", encoded))
 
 
+def render_chat_template(tokenizer: Any, messages: list, **kwargs: Any) -> str:
+    """Disable reasoning for all training prompts, including masked assistant history."""
+    try:
+        return tokenizer.apply_chat_template(messages, tokenize=False, enable_thinking=False, **kwargs)
+    except TypeError as exc:
+        if "unexpected keyword argument 'enable_thinking'" not in str(exc).replace('"', "'"):
+            raise
+        return tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
+
+
 def supervised_turns(tokenizer: Any, rec: dict, *, max_seq_len: int) -> list[tuple[list[int], list[int]]]:
     messages = rec["messages"]
     tools = rec.get("tools")
 
     def render(prefix: list, generate: bool) -> str:
         if getattr(tokenizer, "chat_template", None):
-            return tokenizer.apply_chat_template(
-                prefix, tokenize=False, tools=tools, add_generation_prompt=generate,
-            )
+            return render_chat_template(tokenizer, prefix, tools=tools, add_generation_prompt=generate)
         return render_dory_chat(prefix, tools=tools, add_generation_prompt=generate)
 
     samples = []
