@@ -39,6 +39,17 @@ For local trainer, state and serving tests, use `uv run --extra cuda pytest` wit
 
 For direct or OpenCode evaluations, add `--distractor-tokens 2048` or `4096` to `blood-bench run`. The default of zero preserves the original prompt. See [the study protocol](STUDY.md#2-evaluation-protocol) for the paired arms and timing boundaries.
 
+Use [measure_s0_decay.py](scripts/measure_s0_decay.py) to compare final-pass GDP states at the end of the prompt and score the fixed `train-prefix-sums` reference on the same cache. Positive NLL gain means S0 improved reference likelihood on this TRAIN task. The logit comparison includes any influence retained in attention KV and cannot isolate that pathway.
+
+```sh
+uv run --with torch==2.7.1 --with numpy python scripts/measure_s0_decay.py --tiny
+uv run --extra mlx python scripts/measure_s0_decay.py --backend mlx \
+  --model-dir "$DORY_MODEL" --s0 "blood=$S0" --s0 "snapshot=$SNAPSHOT" \
+  --out runs/s0_decay.json
+```
+
+MLX accepts dense and quantized checkpoints. Each adapter must declare `family=dory2` and `adapter_kind=s0` or `bundle`. Only the `s0.*` component of a bundle is used. The real-model defaults cover both prompt modes at 0, 256, 512, 1,024, 2,048 and 4,096 distractor tokens with four passes.
+
 Run a synthetic CPU latency smoke test with `uv run --with torch --with numpy python scripts/bench_latency.py --tiny`. For measurements, supply trusted local dense weights and adapters. Use `--extra mlx` and `--backend mlx` for MLX.
 
 ```sh
